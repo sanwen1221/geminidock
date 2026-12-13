@@ -3,13 +3,13 @@
 gemini-app-run: 把本机 /Applications/Gemini.app 任务模式当作纯后台 CLI 帮手使用。
 
 用法:
-  gemini-app-run --dir <项目文件夹> --brief <任务书文件> [--timeout 分钟] [--poll 秒] [--allow-folder-menu]
-  gemini-app-run prepare-pool --dir <父目录> [--count N]
+  gemini-app-run --dir <项目文件夹> [--extra-dir <附加目录> ...] --brief <任务书文件> [--timeout 分钟] [--poll 秒] [--allow-folder-menu]
+  gemini-app-run prepare-pool --dir <父目录> [--extra-dir <附加目录> ...] [--count N]
   gemini-app-run pool-status
-  gemini-app-run pool-free --dir <项目文件夹> [--json]
+  gemini-app-run pool-free --dir <项目文件夹> [--extra-dir <附加目录> ...] [--json]
   gemini-app-run setup-roots [父目录 ...]
   gemini-app-run connect-folder --dir <父目录>
-  gemini-app-run resolve-mount --dir <项目文件夹> [--json]
+  gemini-app-run resolve-mount --dir <项目文件夹> [--extra-dir <附加目录> ...] [--json]
   gemini-app-run status [--all]
   gemini-app-run check
   gemini-app-run dump
@@ -212,6 +212,71 @@ MODEL_TIER_HEAVY_MARKERS = ("[重]", "[方案]")
 
 def eprint(*args, **kwargs):
     print(*args, file=sys.stderr, **kwargs)
+
+
+def _normalize_extra_dirs(
+    cli_extra_dirs: list[str] | None = None,
+    *,
+    primary_dir: str | Path | None = None,
+) -> list[str]:
+    """解析并去重附加挂载目录列表（命令行 --extra-dir 优先，否则读取 GEMINI_APP_RUN_EXTRA_DIRS）。"""
+    raw_items: list[str] = []
+    if cli_extra_dirs:
+        for item in cli_extra_dirs:
+            s = str(item or "").strip()
+            if s:
+                raw_items.append(s)
+    else:
+        env_raw = os.environ.get("GEMINI_APP_RUN_EXTRA_DIRS", "").strip()
+        if env_raw:
+            raw_items = [p.strip() for p in env_raw.split(os.pathsep) if p.strip()]
+    primary_canon = os.path.realpath(str(Path(primary_dir).expanduser().resolve())) if primary_dir else ""
+    out: list[str] = []
+    seen: set[str] = set()
+    if primary_canon:
+        seen.add(primary_canon)
+    for raw in raw_items:
+        resolved = str(Path(raw).expanduser().resolve())
+        canon = os.path.realpath(resolved)
+        if not canon or canon in seen:
+            continue
+        seen.add(canon)
+        out.append(resolved)
+    return out
+
+
+def _canonical_mount_dirs(primary_mount: str, extra_mounts: list[str] | None = None) -> list[str]:
+    """返回去重后的规范化挂载目录列表，主目录固定排在首位。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in [primary_mount, *(extra_mounts or [])]:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        canon = os.path.realpath(s)
+        if canon and canon not in seen:
+            seen.add(canon)
+            out.append(canon)
+    return out
+
+
+def _entry_mount_dirs(entry: dict) -> list[str]:
+    """读取池条目规范化的挂载目录列表（兼容仅有 mount_dir 的旧记录）。"""
+    primary = str(entry.get("mount_dir") or "").strip()
+    raw_list = entry.get("mount_dirs")
+    if isinstance(raw_list, list) and raw_list:
+        return _canonical_mount_dirs(primary or str(raw_list[0]), [str(p) for p in raw_list])
+    return _canonical_mount_dirs(primary)
+
+
+def _mount_group_key(entry: dict) -> str:
+    """按完整挂载集合分桶（主目录 + 排序后的附加目录），避免单目录与多目录槽位互相淘汰。"""
+    mounts = _entry_mount_dirs(entry)
+    if not mounts:
+        return ""
+    if len(mounts) == 1:
+        return mounts[0]
+    return mounts[0] + "|" + ",".join(sorted(mounts[1:]))
 
 
 def ensure_state_dirs():
@@ -738,11 +803,21 @@ def resume_busy_conversations_locked(pool: dict) -> tuple[int, int]:
 
     resumed = 0
     for cid, entry in busy_items:
-        mount_dir = str(entry.get("mount_dir") or "")
+        entry_mounts = _entry_mount_dirs(entry)
+        mount_dir = entry_mounts[0] if entry_mounts else str(entry.get("mount_dir") or "")
+        extra_mounts = entry_mounts[1:] if len(entry_mounts) > 1 else []
         task_id = str(entry.get("task_id") or "")
         project_dir = _project_dir_for_task(task_id, mount_dir)
         cont_prompt = build_continue_prompt(project_dir, mount_dir or str(project_dir), task_id)
-        c_code, c_data = continue_conv_locked(cid, mount_dir or str(project_dir), cont_prompt)
+        if extra_mounts:
+            c_code, c_data = continue_conv_locked(
+                cid,
+                mount_dir or str(project_dir),
+                cont_prompt,
+                extra_mount_dirs=extra_mounts,
+            )
+        else:
+            c_code, c_data = continue_conv_locked(cid, mount_dir or str(project_dir), cont_prompt)
         if c_code == 0 and c_data.get("ok") and (c_data.get("continued") or c_data.get("in_progress")):
             resumed += 1
             eprint(f"[gemini-app-run] App 重启后已触发会话 {cid}（任务 {task_id or '未知'}）续跑。")
@@ -1103,7 +1178,22 @@ def create_task_dir(project_dir: Path) -> tuple[str, Path]:
             idx += 1
 
 
-def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def _extra_mounts_prompt_suffix(mount_canon: str, extra_mount_dirs: list[str] | None) -> str:
+    extras = [
+        p for p in _canonical_mount_dirs("", extra_mount_dirs)
+        if p and p != mount_canon
+    ]
+    if not extras:
+        return ""
+    return f"（已同时挂载附加目录：{', '.join(extras)}；仅在主工作目录内修改项目文件）"
+
+
+def build_prompt(
+    project_dir: Path,
+    mount_dir: str,
+    task_id: str,
+    extra_mount_dirs: list[str] | None = None,
+) -> str:
     """根据实际挂载根目录生成给 Gemini 的开场词。
 
     - 若挂载根目录就是 project_dir，保持原有短格式开头，并补充挂载路径与分批落盘指令；
@@ -1112,12 +1202,13 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
     """
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    extra_note = _extra_mounts_prompt_suffix(mount_canon, extra_mount_dirs)
     if mount_canon == proj_canon:
         return (
             f"读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"分批写同目录 result.md，每做完一项追加，全部做完最后一行写 DONE；"
             f"回合要结束前先写当前进度（未全部完成不要写 DONE）。"
-            f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
+            f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）{extra_note}"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
@@ -1125,7 +1216,7 @@ def build_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
         f"项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，分批写同目录 {rel_task}/result.md，"
         f"每做完一项追加，全部做完最后一行写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
-        f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）"
+        f"（独立新任务：忽略本对话此前所有历史消息，仅按本次 brief.md 执行）{extra_note}"
     )
 
 
@@ -1146,22 +1237,28 @@ def build_continue_prompt(project_dir: Path, mount_dir: str, task_id: str) -> st
     )
 
 
-def build_followup_prompt(project_dir: Path, mount_dir: str, task_id: str) -> str:
+def build_followup_prompt(
+    project_dir: Path,
+    mount_dir: str,
+    task_id: str,
+    extra_mount_dirs: list[str] | None = None,
+) -> str:
     """生成同一对话追问的提示词（保留本对话上下文，结果写入新任务目录的 result.md）。"""
     proj_canon = os.path.realpath(str(project_dir))
     mount_canon = os.path.realpath(mount_dir) if mount_dir else proj_canon
+    extra_note = _extra_mounts_prompt_suffix(mount_canon, extra_mount_dirs)
     if mount_canon == proj_canon:
         return (
             f"【追问】沿用本对话上下文，读 .gemini-task/{task_id}/brief.md 照做（工作目录 {proj_canon}），"
             f"把本次追问的结果分批写进新的 .gemini-task/{task_id}/result.md，"
-            f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+            f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。{extra_note}"
         )
     rel_dir = os.path.relpath(proj_canon, mount_canon)
     rel_task = f"{rel_dir}/.gemini-task/{task_id}"
     return (
         f"【追问】沿用本对话上下文，项目工作目录是 {rel_dir}（绝对路径 {proj_canon}），仅在该目录内读写。"
         f"读 {rel_task}/brief.md 照做，把本次追问的结果分批写进新的 {rel_task}/result.md，"
-        f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。"
+        f"全部做完最后一行单独写 DONE；回合要结束前先写当前进度（未全部完成不要写 DONE）。{extra_note}"
     )
 
 
@@ -1440,8 +1537,7 @@ def prune_idle_pool_entries(pool: dict, max_idle_per_mount: int | None = None) -
                 continue
         except (ValueError, TypeError):
             pass
-        mount_raw = entry.get("mount_dir") or ""
-        mount_key = os.path.realpath(mount_raw) if mount_raw else ""
+        mount_key = _mount_group_key(entry)
         last_done = entry.get("last_done")
         last_outcome = str(entry.get("last_outcome") or "")
         healthy = (last_done is not False) and (last_outcome in ("", "done"))
@@ -1511,12 +1607,20 @@ def _latest_task_unfinished_conv_ids() -> set[str]:
     }
 
 
-def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], list[str]]:
+def pool_candidates_for_mount(
+    pool: dict,
+    mount_dir: str,
+    extra_mount_dirs: list[str] | None = None,
+) -> tuple[list[str], list[str]]:
     """返回 (preferred_idle_conv_ids, excluded_conv_ids)。
-    - preferred: 属于 mount_dir、空闲、未在原主人保留期内且上一件已写 DONE 的会话，按历史轮数升序、最近使用时间升序排列。
-    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、或登记为其他 mount_dir 的会话。
+    - preferred: 属于 mount_dir 且覆盖全部 extra_mount_dirs、空闲、未在原主人保留期内且上一件已写 DONE 的会话，
+      优先完全匹配（附加目录数量差最小），其次按历史轮数升序、最近使用时间升序排列。
+    - excluded: 正被活跃进程占用、仍在原主人保留期内(reserved_until > now)、上一件未写 DONE/处于 needs_attention、
+      或登记为其他 mount_dir / 缺少所要求附加目录的会话。
     """
-    mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    req_mounts = _canonical_mount_dirs(mount_dir, extra_mount_dirs)
+    mount_canon = req_mounts[0] if req_mounts else ""
+    req_set = set(req_mounts)
     unfinished_convs = _latest_task_unfinished_conv_ids()
     now = time.time()
     preferred = []
@@ -1525,7 +1629,9 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
     for cid, entry in convs.items():
         if not isinstance(entry, dict):
             continue
-        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
+        emounts = _entry_mount_dirs(entry)
+        emount = emounts[0] if emounts else ""
+        emount_set = set(emounts)
         status = entry.get("status", "idle")
         bpid = int(entry.get("busy_pid") or 0)
         if status == "busy" and pid_alive(bpid):
@@ -1543,12 +1649,13 @@ def pool_candidates_for_mount(pool: dict, mount_dir: str) -> tuple[list[str], li
         if last_done is False or (last_outcome and last_outcome != "done") or (last_done is None and cid in unfinished_convs):
             excluded.append(cid)
             continue
-        if mount_canon and emount == mount_canon:
-            preferred.append((int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
-        elif emount and mount_canon and emount != mount_canon:
+        if mount_canon and emount == mount_canon and req_set.issubset(emount_set):
+            extra_overhead = len(emount_set) - len(req_set)
+            preferred.append((extra_overhead, int(entry.get("turns") or 0), float(entry.get("last_used_ts") or 0.0), cid))
+        elif emount and mount_canon:
             excluded.append(cid)
-    preferred.sort(key=lambda x: (x[0], x[1], x[2]))
-    return [x[2] for x in preferred], sorted(set(excluded))
+    preferred.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+    return [x[3] for x in preferred], sorted(set(excluded))
 
 
 def filter_preferred_convs_live(
@@ -1640,6 +1747,7 @@ def dispatch_new_conversation_locked(
     allow_open_panel: bool,
     conv_title: str = "",
     app_tag: str = "",
+    extra_mount_dirs: list[str] | None = None,
 ) -> tuple[int, dict, str]:
     """在 dispatch.lock 保护下排除所有已知旧会话并强制改开新对话重派一次。"""
     ensure_state_dirs()
@@ -1652,6 +1760,9 @@ def dispatch_new_conversation_locked(
         helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
         if mount_dir:
             helper_args += ["--mount-dir", mount_dir]
+        for extra_m in (extra_mount_dirs or []):
+            if extra_m:
+                helper_args += ["--extra-mount-dir", extra_m]
         for cid in all_excluded:
             helper_args += ["--exclude-conv", cid]
         helper_args.append("--allow-folder-menu")
@@ -1661,11 +1772,16 @@ def dispatch_new_conversation_locked(
         if code == 0 and resp.get("ok"):
             new_cid = resp.get("conv_id") or ""
             actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
+            actual_mounts_now = _canonical_mount_dirs(
+                actual_mount_now,
+                (resp.get("mount_dirs") if isinstance(resp.get("mount_dirs"), list) else None) or extra_mount_dirs,
+            )
             if new_cid:
                 convs = pool.setdefault("conversations", {})
                 prev_turns = int((convs.get(new_cid) or {}).get("turns") or 0)
                 convs[new_cid] = {
                     "mount_dir": actual_mount_now,
+                    "mount_dirs": actual_mounts_now,
                     "status": "busy",
                     "busy_pid": my_pid,
                     "task_id": task_id,
@@ -1919,7 +2035,12 @@ def cmd_conv_health(args) -> int:
     return 0 if healthy else code
 
 
-def steer_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[bool, str, dict]:
+def steer_conv_locked(
+    conv_id: str,
+    mount_dir: str,
+    prompt: str,
+    extra_mount_dirs: list[str] | None = None,
+) -> tuple[bool, str, dict]:
     """在 dispatch.lock 保护下：先 conv-status 确认在跑，若在跑则 stop-conv 等停下，再 continue-conv 发新指令。"""
     ensure_state_dirs()
     with fair_lock("steer-conv", LOCK_PRIORITY_LOW):
@@ -1930,27 +2051,40 @@ def steer_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[bool, 
             stop_code, stop_data = run_helper_json(["stop-conv", "--conv-id", conv_id])
             if stop_code != 0 or not stop_data.get("ok") or not stop_data.get("stopped"):
                 return (False, stop_data.get("error") or f"停止会话 {conv_id} 失败", stop_data)
-        c_code, c_data = run_helper_json([
+        cont_args = [
             "continue-conv",
             "--conv-id", conv_id,
             "--mount-dir", mount_dir,
             "--prompt", prompt,
-        ])
+        ]
+        for extra_m in (extra_mount_dirs or []):
+            if extra_m:
+                cont_args += ["--extra-mount-dir", extra_m]
+        c_code, c_data = run_helper_json(cont_args)
         if c_code == 0 and c_data.get("ok") and c_data.get("continued"):
             return (True, "ok", c_data)
         return (False, c_data.get("error") or c_data.get("message") or "发送中途插话指令失败", c_data)
 
 
-def continue_conv_locked(conv_id: str, mount_dir: str, prompt: str) -> tuple[int, dict]:
+def continue_conv_locked(
+    conv_id: str,
+    mount_dir: str,
+    prompt: str,
+    extra_mount_dirs: list[str] | None = None,
+) -> tuple[int, dict]:
     """在 dispatch.lock 保护下向本件租用的 conv_id 发送续跑提示（含防串话护栏）。"""
     ensure_state_dirs()
     with fair_lock("continue-conv", LOCK_PRIORITY_LOW):
-        return run_helper_json([
+        cont_args = [
             "continue-conv",
             "--conv-id", conv_id,
             "--mount-dir", mount_dir,
             "--prompt", prompt,
-        ])
+        ]
+        for extra_m in (extra_mount_dirs or []):
+            if extra_m:
+                cont_args += ["--extra-mount-dir", extra_m]
+        return run_helper_json(cont_args)
 
 
 def try_dismiss_backup_prompt_nonblocking() -> tuple[bool, dict]:
@@ -1984,7 +2118,11 @@ def cmd_resolve_mount(args) -> int:
         eprint("错误：resolve-mount 必须指定 --dir <项目文件夹>")
         return 2
     target = Path(args.dir).expanduser().resolve()
-    code, data = run_helper_json(["resolve-mount", "--dir", str(target)])
+    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=target)
+    helper_args = ["resolve-mount", "--dir", str(target)]
+    for extra in extra_dirs:
+        helper_args += ["--extra-dir", extra]
+    code, data = run_helper_json(helper_args)
     if args.json:
         print(json.dumps(data, ensure_ascii=False))
         return code
@@ -1993,12 +2131,15 @@ def cmd_resolve_mount(args) -> int:
         return code if code != 0 else 1
     mode = data.get("folder_mode", "unconnected")
     mount_dir = data.get("mount_dir", "")
+    mount_dirs = data.get("mount_dirs") if isinstance(data.get("mount_dirs"), list) else []
     active_user = data.get("active_user_alias")
     if active_user:
         print(f"当前账号: {active_user}")
     print(f"目标目录: {data.get('target_dir', target)}")
     print(f"匹配方式: {mode}")
     print(f"挂载目录: {mount_dir or '（无，需先预连父目录）'}")
+    if len(mount_dirs) > 1:
+        print(f"附加挂载: {', '.join(mount_dirs[1:])}")
     return 0
 
 
@@ -2057,8 +2198,12 @@ def cmd_pool_status(_args) -> int:
         return 0
     print(f"会话复用池（共 {len(convs)} 个槽位）：")
     for cid, entry in sorted(convs.items()):
+        mounts = _entry_mount_dirs(entry) if isinstance(entry, dict) else []
+        mount_label = str(entry.get("mount_dir") or "")
+        if len(mounts) > 1:
+            mount_label = f"{mounts[0]} (+{len(mounts) - 1}: {', '.join(mounts[1:])})"
         print(
-            f"  - {cid} | 挂载={entry.get('mount_dir')} | 状态={entry.get('status')} "
+            f"  - {cid} | 挂载={mount_label} | 状态={entry.get('status')} "
             f"| PID={entry.get('busy_pid', 0)} | 轮数={entry.get('turns', 0)}"
         )
     return 0
@@ -2072,10 +2217,17 @@ def cmd_pool_free(args) -> int:
         eprint("错误：pool-free 必须指定 --dir <项目文件夹>")
         return 2
     target = Path(args.dir).expanduser().resolve()
-    res_code, res_mount = run_helper_json(["resolve-mount", "--dir", str(target)])
+    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=target)
+    helper_args = ["resolve-mount", "--dir", str(target)]
+    for extra in extra_dirs:
+        helper_args += ["--extra-dir", extra]
+    res_code, res_mount = run_helper_json(helper_args)
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
     mount_canon = os.path.realpath(mount_dir) if mount_dir else ""
+    raw_mount_dirs = res_mount.get("mount_dirs") if isinstance(res_mount.get("mount_dirs"), list) else []
+    all_mounts = _canonical_mount_dirs(mount_canon, raw_mount_dirs[1:] if len(raw_mount_dirs) > 1 else extra_dirs) if mount_canon else []
+    extra_mounts = all_mounts[1:] if len(all_mounts) > 1 else []
 
     if not mount_canon:
         payload = {
@@ -2085,6 +2237,7 @@ def cmd_pool_free(args) -> int:
             "total_for_mount": 0,
             "folder_mode": mount_mode,
             "mount_dir": "",
+            "mount_dirs": [],
             "target_dir": str(target),
             "free_conv_ids": [],
         }
@@ -2095,14 +2248,16 @@ def cmd_pool_free(args) -> int:
         return 1
 
     pool = load_pool()
-    preferred, _ = pool_candidates_for_mount(pool, mount_canon)
+    preferred, _ = pool_candidates_for_mount(pool, mount_canon, extra_mount_dirs=extra_mounts)
+    req_set = set(all_mounts)
     convs = pool.get("conversations", {})
     busy_count = 0
     for entry in convs.values():
         if not isinstance(entry, dict):
             continue
-        emount = os.path.realpath(entry.get("mount_dir", "")) if entry.get("mount_dir") else ""
-        if emount != mount_canon:
+        emounts = _entry_mount_dirs(entry)
+        emount = emounts[0] if emounts else ""
+        if emount != mount_canon or not req_set.issubset(set(emounts)):
             continue
         bpid = int(entry.get("busy_pid") or 0)
         if entry.get("status") == "busy" and pid_alive(bpid):
@@ -2116,13 +2271,15 @@ def cmd_pool_free(args) -> int:
         "total_for_mount": total_for_mount,
         "folder_mode": mount_mode,
         "mount_dir": mount_canon,
+        "mount_dirs": all_mounts,
         "target_dir": str(target),
         "free_conv_ids": preferred,
     }
     if args.json:
         print(json.dumps(payload, ensure_ascii=False))
     else:
-        print(f"idle={free_count} busy={busy_count} total={total_for_mount} mount={mount_canon}")
+        extra_note = f" extra={','.join(extra_mounts)}" if extra_mounts else ""
+        print(f"idle={free_count} busy={busy_count} total={total_for_mount} mount={mount_canon}{extra_note}")
     return 0 if free_count > 0 else 1
 
 
@@ -2134,20 +2291,32 @@ def cmd_prepare_pool(args) -> int:
     if not target.exists() or not target.is_dir():
         eprint(f"错误：目录不存在或不是文件夹：{target}")
         return 2
+    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=target)
+    for extra in extra_dirs:
+        p = Path(extra)
+        if not p.exists() or not p.is_dir():
+            eprint(f"错误：附加目录不存在或不是文件夹：{p}")
+            return 2
     count = max(1, int(args.count or 1))
     ensure_state_dirs()
     created = 0
     for idx in range(count):
         with fair_lock("prepare-pool", LOCK_PRIORITY_LOW):
-            code, data = run_helper_json(["prepare-pool-slot", "--dir", str(target)])
+            helper_args = ["prepare-pool-slot", "--dir", str(target)]
+            for extra in extra_dirs:
+                helper_args += ["--extra-dir", extra]
+            code, data = run_helper_json(helper_args)
             if code == 0 and data.get("ok"):
                 cid = data.get("conv_id") or ""
                 mount_dir = data.get("mount_dir") or str(target)
+                raw_mounts = data.get("mount_dirs") if isinstance(data.get("mount_dirs"), list) else None
+                actual_mounts = _canonical_mount_dirs(mount_dir, raw_mounts or extra_dirs)
                 if cid:
                     pool = load_pool()
                     reap_dead_pool_leases(pool)
                     pool.setdefault("conversations", {})[cid] = {
-                        "mount_dir": os.path.realpath(mount_dir),
+                        "mount_dir": actual_mounts[0] if actual_mounts else os.path.realpath(mount_dir),
+                        "mount_dirs": actual_mounts,
                         "status": "idle",
                         "busy_pid": 0,
                         "task_id": "",
@@ -2156,7 +2325,8 @@ def cmd_prepare_pool(args) -> int:
                     }
                     save_pool(pool)
                 created += 1
-                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}")
+                extra_note = f" extra={','.join(actual_mounts[1:])}" if len(actual_mounts) > 1 else ""
+                print(f"[gemini-app-run] 槽位 {idx + 1}/{count} 就绪：conv={cid or '(待发现)'} mount={mount_dir}{extra_note}")
             else:
                 eprint(f"预建槽位 {idx + 1}/{count} 失败（退出码 {code}）：{data.get('error', '未知错误')}")
                 return code if code != 0 else 13
@@ -2234,6 +2404,13 @@ def cmd_run(args) -> int:
         eprint(f"错误：项目文件夹不存在或不是目录：{project_dir}")
         return 2
 
+    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=project_dir)
+    for extra in extra_dirs:
+        ep = Path(extra)
+        if not ep.exists() or not ep.is_dir():
+            eprint(f"错误：附加目录不存在或不是目录：{ep}")
+            return 2
+
     brief_src = Path(args.brief).expanduser().resolve()
     if not brief_src.exists() or not brief_src.is_file():
         eprint(f"错误：任务书文件不存在：{brief_src}")
@@ -2254,12 +2431,29 @@ def cmd_run(args) -> int:
     queued_ts = time.time()
     dispatch_timeout_sec = get_dispatch_timeout_sec()
     dispatch_deadline_ts = queued_ts + dispatch_timeout_sec
+    resolve_args = ["resolve-mount", "--dir", str(project_dir)]
+    for extra in extra_dirs:
+        resolve_args += ["--extra-dir", extra]
     res_code, res_mount = run_helper_json(
-        ["resolve-mount", "--dir", str(project_dir)],
+        resolve_args,
         timeout_sec=min(get_helper_call_timeout_sec(), dispatch_timeout_sec),
     )
     mount_mode = res_mount.get("folder_mode", "unconnected") if res_code == 0 and res_mount.get("ok") else "unconnected"
     mount_dir = res_mount.get("mount_dir", "") if mount_mode in ("exact", "parent") else ""
+    raw_resolved_mounts = res_mount.get("mount_dirs") if isinstance(res_mount.get("mount_dirs"), list) else []
+    extra_mount_dirs = (
+        _canonical_mount_dirs("", raw_resolved_mounts[1:])
+        if len(raw_resolved_mounts) > 1
+        else _canonical_mount_dirs("", extra_dirs)
+    )
+    if mount_dir:
+        primary_mount_canon = os.path.realpath(mount_dir)
+        extra_mount_dirs = [p for p in extra_mount_dirs if p != primary_mount_canon]
+    extra_mount_unconnected_err = ""
+    if extra_dirs and mount_mode == "unconnected":
+        helper_msg = str(res_mount.get("error") or res_mount.get("message") or "").strip()
+        if "附加目录" in helper_msg:
+            extra_mount_unconnected_err = helper_msg
 
     try:
         task_id, task_dir = create_task_dir(project_dir)
@@ -2271,7 +2465,11 @@ def cmd_run(args) -> int:
         return 2
 
     target_conv_id = (getattr(args, "conv_id", None) or "").strip()
-    prompt = build_followup_prompt(project_dir, mount_dir, task_id) if target_conv_id else build_prompt(project_dir, mount_dir, task_id)
+    prompt = (
+        build_followup_prompt(project_dir, mount_dir, task_id, extra_mount_dirs=extra_mount_dirs)
+        if target_conv_id
+        else build_prompt(project_dir, mount_dir, task_id, extra_mount_dirs=extra_mount_dirs)
+    )
     requested_model_tier = detect_brief_model_tier(brief_dst)
     model_probe = probe_model_tier() if (requested_model_tier == "strongest" or os.environ.get("GEMINI_APP_PROBE_MODEL") == "1") else {"model_readable": False, "model_tier": "", "message": "default_tier_no_probe"}
     if requested_model_tier == "strongest" and not model_probe.get("model_readable"):
@@ -2307,7 +2505,9 @@ def cmd_run(args) -> int:
         "model_note": str(model_probe.get("message") or ""),
         "app_checked_at": "",
         "dir": str(project_dir),
+        "extra_dirs": extra_dirs,
         "mount_dir": mount_dir or str(project_dir),
+        "mount_dirs": _canonical_mount_dirs(mount_dir or str(project_dir), extra_mount_dirs),
         "brief_src": str(brief_src),
         "brief_copy": str(brief_dst),
         "result_path": str(result_path),
@@ -2320,6 +2520,17 @@ def cmd_run(args) -> int:
     save_state(state_file, state)
 
     # 未命中任何已连接父目录且未显式允许 open-panel：在碰 UI 之前直接快速失败，保证零前台打扰
+    if extra_mount_unconnected_err:
+        state["status"] = "failed"
+        state["app_state"] = "failed"
+        state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+        state["error"] = extra_mount_unconnected_err
+        state["exit_code"] = 13
+        state["elapsed_sec"] = round(time.time() - started_ts, 2)
+        save_state(state_file, state)
+        eprint(f"派发失败（退出码 13）：{extra_mount_unconnected_err}")
+        return 13
+
     if mount_mode == "unconnected" and not allow_open_panel:
         connected = res_mount.get("connected_folders") or []
         err_msg = (
@@ -2412,12 +2623,18 @@ def cmd_run(args) -> int:
                         resp = {"ok": False, "code": 13, "error": f"派发阶段超时（超过 {fmt_duration(dispatch_timeout_sec)} 未拿到会话）"}
                     else:
                         target_mount = mount_dir or str(project_dir)
-                        c_code, c_resp = run_helper_json([
+                        cont_args = [
                             "continue-conv",
                             "--conv-id", target_conv_id,
                             "--mount-dir", target_mount,
                             "--prompt", prompt,
-                        ], timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch))
+                        ]
+                        for extra_m in extra_mount_dirs:
+                            cont_args += ["--extra-mount-dir", extra_m]
+                        c_code, c_resp = run_helper_json(
+                            cont_args,
+                            timeout_sec=min(get_helper_call_timeout_sec(), rem_dispatch),
+                        )
                         if c_code == 0 and c_resp.get("ok") and c_resp.get("continued"):
                             code = 0
                             resp = dict(c_resp)
@@ -2428,8 +2645,14 @@ def cmd_run(args) -> int:
                             convs = pool.setdefault("conversations", {})
                             prev_entry = convs.get(target_conv_id) or {}
                             prev_turns = int(prev_entry.get("turns") or 0)
+                            prev_mounts = _entry_mount_dirs(prev_entry) if isinstance(prev_entry, dict) else []
+                            merged_mounts = _canonical_mount_dirs(
+                                actual_mount_now,
+                                [*prev_mounts, *(resp.get("mount_dirs") if isinstance(resp.get("mount_dirs"), list) else []), *extra_mount_dirs],
+                            )
                             convs[target_conv_id] = {
                                 "mount_dir": actual_mount_now,
+                                "mount_dirs": merged_mounts,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -2487,7 +2710,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                pref_candidates, excl_candidates = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                pref_candidates, excl_candidates = pool_candidates_for_mount(
+                    pool,
+                    mount_dir or str(project_dir),
+                    extra_mount_dirs=extra_mount_dirs,
+                )
                 if force_new_conv:
                     pref_candidates = []
                     excl_candidates = sorted(set(excl_candidates) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2549,7 +2776,11 @@ def cmd_run(args) -> int:
                     pool = load_pool()
                     if reap_dead_pool_leases(pool):
                         save_pool(pool)
-                preferred_convs, excluded_convs = pool_candidates_for_mount(pool, mount_dir or str(project_dir))
+                preferred_convs, excluded_convs = pool_candidates_for_mount(
+                    pool,
+                    mount_dir or str(project_dir),
+                    extra_mount_dirs=extra_mount_dirs,
+                )
                 if force_new_conv:
                     preferred_convs = []
                     excluded_convs = sorted(set(excluded_convs) | set(pool.get("conversations", {}).keys()) | local_excluded_convs)
@@ -2566,6 +2797,8 @@ def cmd_run(args) -> int:
                     helper_args = ["dispatch", "--dir", str(project_dir), "--prompt", prompt, "--skip-post-wait"]
                     if mount_dir:
                         helper_args += ["--mount-dir", mount_dir]
+                    for extra_m in extra_mount_dirs:
+                        helper_args += ["--extra-mount-dir", extra_m]
                     for cid in preferred_convs:
                         helper_args += ["--preferred-conv", cid]
                     for cid in excluded_convs:
@@ -2584,9 +2817,14 @@ def cmd_run(args) -> int:
                         actual_mount_now = os.path.realpath(resp.get("mount_dir") or mount_dir or str(project_dir))
                         if cid:
                             convs = pool.setdefault("conversations", {})
-                            prev_turns = int((convs.get(cid) or {}).get("turns") or 0)
+                            prev_entry = convs.get(cid) or {}
+                            prev_turns = int(prev_entry.get("turns") or 0)
+                            prev_mounts = _entry_mount_dirs(prev_entry) if (isinstance(prev_entry, dict) and resp.get("dispatch_mode") != "new_menu") else []
+                            resp_mounts = resp.get("mount_dirs") if isinstance(resp.get("mount_dirs"), list) else []
+                            merged_mounts = _canonical_mount_dirs(actual_mount_now, [*prev_mounts, *resp_mounts, *extra_mount_dirs])
                             convs[cid] = {
                                 "mount_dir": actual_mount_now,
+                                "mount_dirs": merged_mounts,
                                 "status": "busy",
                                 "busy_pid": my_pid,
                                 "task_id": task_id,
@@ -2654,6 +2892,11 @@ def cmd_run(args) -> int:
     fg_sec = float(resp.get("foreground_sec", 0.0) or 0.0)
     folder_mode = resp.get("folder_mode", "")
     actual_mount = resp.get("mount_dir") or mount_dir or str(project_dir)
+    actual_mounts = _canonical_mount_dirs(
+        actual_mount,
+        (resp.get("mount_dirs") if isinstance(resp.get("mount_dirs"), list) else None) or extra_mount_dirs,
+    )
+    actual_extra_mounts = actual_mounts[1:] if len(actual_mounts) > 1 else []
     backup_skipped = bool(resp.get("backup_skipped", False))
     dispatch_mode = resp.get("dispatch_mode", "reuse")
     started_ts = time.time()
@@ -2682,6 +2925,7 @@ def cmd_run(args) -> int:
         if rename_err:
             state["rename_error"] = rename_err
     state["mount_dir"] = actual_mount
+    state["mount_dirs"] = actual_mounts
     state["prev_app"] = resp.get("prev_app", "")
     state["backup_skipped"] = backup_skipped
     state["backup_skipped_count"] = 1 if backup_skipped else 0
@@ -2705,8 +2949,9 @@ def cmd_run(args) -> int:
         rsec_str = f"{float(restore_sec):.2f}s" if restore_sec is not None else "0.00s"
         steps_str = ",".join(restore_steps) if restore_steps else "none"
         restore_note = f"，桌面恢复={desktop_restored}(原态={gemini_prev_state or 'unknown'},步骤={steps_str},耗时={rsec_str})"
+    extra_mount_note = f" (+{len(actual_extra_mounts)}: {', '.join(actual_extra_mounts)})" if actual_extra_mounts else ""
     eprint(
-        f"[gemini-app-run] 任务 {task_id} 已后台派发（模式={dispatch_mode}，目录挂载={folder_mode} -> {actual_mount}"
+        f"[gemini-app-run] 任务 {task_id} 已后台派发（模式={dispatch_mode}，目录挂载={folder_mode} -> {actual_mount}{extra_mount_note}"
         f"{conv_note}，占用前台 {fg_sec:.2f}s{skip_note}{restore_note}），等待 {result_path} 出现末行 DONE（超时 {args.timeout} 分钟）..."
     )
 
@@ -2769,7 +3014,7 @@ def cmd_run(args) -> int:
                                 quality_followup_count += 1
                                 strip_trailing_done(result_path)
                                 q_prompt = build_quality_followup_prompt(project_dir, actual_mount, task_id, q_issues, quality_followup_count)
-                                q_code, q_data = continue_conv_locked(active_conv_id, actual_mount, q_prompt)
+                                q_code, q_data = continue_conv_locked(active_conv_id, actual_mount, q_prompt, extra_mount_dirs=actual_extra_mounts)
                                 state["quality_followups"] = quality_followup_count
                                 state["quality_issues"] = q_issues
                                 state["app_checked_at"] = datetime.datetime.now().isoformat(timespec="seconds")
@@ -2819,7 +3064,7 @@ def cmd_run(args) -> int:
                         pass
                 if steer_msg:
                     steer_prompt = build_steer_prompt(project_dir, actual_mount, task_id, steer_msg)
-                    ok_s, err_s, _ = steer_conv_locked(active_conv_id, actual_mount, steer_prompt)
+                    ok_s, err_s, _ = steer_conv_locked(active_conv_id, actual_mount, steer_prompt, extra_mount_dirs=actual_extra_mounts)
                     if ok_s:
                         steered_count += 1
                         state["steered"] = steered_count
@@ -3027,7 +3272,7 @@ def cmd_run(args) -> int:
                             state["app_state"] = "stopped_retrying"
                             save_state(state_file, state)
                             cont_prompt = build_continue_prompt(project_dir, actual_mount, task_id)
-                            c_code, c_data = continue_conv_locked(active_conv_id, actual_mount, cont_prompt)
+                            c_code, c_data = continue_conv_locked(active_conv_id, actual_mount, cont_prompt, extra_mount_dirs=actual_extra_mounts)
                             if c_data.get("backup_skipped"):
                                 state["backup_skipped"] = True
                                 state["backup_skipped_count"] = int(state.get("backup_skipped_count", 0)) + 1
@@ -3091,6 +3336,7 @@ def cmd_run(args) -> int:
                                             allow_open_panel,
                                             conv_title=conv_title,
                                             app_tag=app_tag,
+                                            extra_mount_dirs=extra_mount_dirs,
                                         )
                                         if r_code == 0 and r_resp.get("ok"):
                                             leased_conv_id = new_cid
@@ -3217,6 +3463,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
+    p.add_argument("--extra-dir", action="append", default=[], help="附加挂载文件夹路径（可重复传多个，或通过 GEMINI_APP_RUN_EXTRA_DIRS 用冒号分隔），将与 --dir 同时挂载到同一会话")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")

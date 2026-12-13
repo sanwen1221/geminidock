@@ -21,6 +21,7 @@ Turn the native macOS **`/Applications/Gemini.app` (Task Mode)** into a zero-pop
 - **Not a reverse proxy / no traffic interception**: GeminiDock never intercepts traffic, extracts cookies/tokens, forwards API calls, or bypasses rate limits. It strictly uses macOS Accessibility APIs (`AXUIElement`) to submit prompts into pre-warmed background conversations in your locally signed-in `/Applications/Gemini.app` and polls `<project>/.gemini-task/<id>/result.md`.
 - **Responsible usage**: Treat your subscription quota as a normal ceiling — do not rotate multiple accounts to evade limits or run abusive burst scripts. No automation tool can guarantee future vendor policy changes; use at your own discretion.
 - **Model capability & recommended split**: Gemini.app Task Mode currently does **not** allow adjusting thinking effort. It works best for focused single-file or localized edits, unit tests, documentation, codebase exploration, and web lookup (`google:search` / `google:browse`). Keep large cross-file refactors, architecture design, high-effort debugging, and host network commands (`git push`, `npm install`) in your primary agent.
+- **Multi-folder mounting (`--extra-dir`)**: Attach multiple connected folders to a single Gemini.app task conversation (e.g. your repo + toolchain/dependency folder such as `~/Library/pnpm`) via repeatable `--extra-dir`, `GEMINI_APP_RUN_EXTRA_DIRS`, or MCP `extra_dirs`.
 - **Multi-account safe**: Automatically reads `active_user_alias` from `~/Library/Application Support/com.google.GeminiMacOS/account_config` (or `GEMINI_APP_RUN_USER_ALIAS`) and strictly isolates connected folders per account.
 
 ---
@@ -42,7 +43,7 @@ bash scripts/setup-agent.sh --agent all
 #    (If a host app was updated, remove it with '-' and re-add with '+')
 
 # 4. Add your parent folder (e.g. ~/projects) in Gemini App Settings -> Tasks -> Connected Folders,
-#    then pre-warm 2 reusable slots and verify:
+#    then pre-warm 2 reusable slots and verify (pass --extra-dir to attach additional folders):
 geminidock prepare-pool --dir ~/projects --count 2
 bash scripts/doctor.sh
 ```

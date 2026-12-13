@@ -59,13 +59,32 @@ def arg_val(flag, default=""):
 
 if cmd == "resolve-mount":
     target = canon(arg_val("--dir"))
+    extra_dirs = [canon(args[i + 1]) for i in range(len(args) - 1) if args[i] == "--extra-dir"]
     best = best_root(target)
     mode = "exact" if best == target and best else ("parent" if best else "unconnected")
+    mount_dirs = [best] if best else []
+    for ex in extra_dirs:
+        eb = best_root(ex)
+        if not eb:
+            print(json.dumps({
+                "ok": True,
+                "code": 0,
+                "message": f"附加目录不在任何已连接父目录内：{ex}",
+                "folder_mode": "unconnected",
+                "mount_dir": "",
+                "mount_dirs": [],
+                "target_dir": target,
+                "connected_folders": [canon(c) for c in connected],
+            }, ensure_ascii=False))
+            sys.exit(0)
+        if eb not in mount_dirs:
+            mount_dirs.append(eb)
     print(json.dumps({
         "ok": True,
         "code": 0,
         "folder_mode": mode,
         "mount_dir": best,
+        "mount_dirs": mount_dirs,
         "target_dir": target,
         "connected_folders": [canon(c) for c in connected],
     }, ensure_ascii=False))
@@ -100,6 +119,7 @@ if cmd == "dispatch":
     t1 = time.time()
     target = canon(arg_val("--dir"))
     mount = arg_val("--mount-dir")
+    extra_mounts = [canon(args[i + 1]) for i in range(len(args) - 1) if args[i] in ("--extra-mount-dir", "--extra-dir")]
     allow_open = "--allow-open-panel" in args
     allow_folder_menu = "--allow-folder-menu" in args
     preferred_convs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--preferred-conv"]
@@ -108,6 +128,7 @@ if cmd == "dispatch":
         "cmd": cmd,
         "dir": target,
         "mount_dir": mount,
+        "extra_mount_dirs": extra_mounts,
         "prompt": prompt,
         "allow_open_panel": allow_open,
         "allow_folder_menu": allow_folder_menu,
@@ -191,6 +212,7 @@ if cmd == "dispatch":
             "code": 0,
             "folder_mode": mode,
             "mount_dir": mount or target,
+            "mount_dirs": [canon(mount or target)] + [m for m in extra_mounts if m != canon(mount or target)],
             "target_dir": target,
             "foreground_sec": 0.0,
             "prev_app": "Claude",
@@ -210,6 +232,7 @@ if cmd == "dispatch":
         "code": 0,
         "folder_mode": mode,
         "mount_dir": mount or target,
+        "mount_dirs": [canon(mount or target)] + [m for m in extra_mounts if m != canon(mount or target)],
         "target_dir": target,
         "foreground_sec": 0.0 if mount else 2.5,
         "prev_app": "Claude",
@@ -221,17 +244,20 @@ if cmd == "dispatch":
 
 if cmd == "prepare-pool-slot":
     target = canon(arg_val("--dir"))
+    extra_dirs = [canon(args[i + 1]) for i in range(len(args) - 1) if args[i] == "--extra-dir"]
+    mount_dirs = [target] + [e for e in extra_dirs if e != target]
     cnt_f = log_file.with_suffix(".prep_count")
     cnt = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
     cnt += 1
     cnt_f.write_text(str(cnt), encoding="utf-8")
     cid = f"sidebar.conversation.c_pool{cnt:03d}"
     with log_file.open("a", encoding="utf-8") as f:
-        f.write(json.dumps({"cmd": cmd, "dir": target, "conv_id": cid}, ensure_ascii=False) + "\n")
+        f.write(json.dumps({"cmd": cmd, "dir": target, "extra_dirs": extra_dirs, "conv_id": cid}, ensure_ascii=False) + "\n")
     print(json.dumps({
         "ok": True,
         "code": 0,
         "mount_dir": target,
+        "mount_dirs": mount_dirs,
         "target_dir": target,
         "conv_id": cid,
         "dispatch_mode": "prepare_pool",
@@ -326,6 +352,7 @@ if cmd == "conv-status":
 if cmd == "continue-conv":
     cid = arg_val("--conv-id")
     mount = arg_val("--mount-dir")
+    extra_mounts = [canon(args[i + 1]) for i in range(len(args) - 1) if args[i] in ("--extra-mount-dir", "--extra-dir")]
     prompt = arg_val("--prompt")
     cnt_f = log_file.with_suffix(".continue_count")
     cnt = int(cnt_f.read_text(encoding="utf-8").strip()) if cnt_f.exists() else 0
@@ -342,6 +369,7 @@ if cmd == "continue-conv":
             "cmd": cmd,
             "conv_id": cid,
             "mount_dir": mount,
+            "extra_mount_dirs": extra_mounts,
             "prompt": prompt,
             "call": cnt,
             "press_err": press_err,
@@ -3317,6 +3345,223 @@ function run(argv) {
         self.assertEqual(st.get("requested_model_tier"), "strongest", st)
         self.assertFalse(st.get("model_readable"), st)
         self.assertEqual(st.get("model_tier"), "", st)
+
+    def test_native_helper_resolve_mount_multi_folder(self):
+        """原生 gemini-ax-helper resolve-mount 支持多个 --extra-dir，且未连接附加目录时返回退出码 13。"""
+        self.assertTrue(HELPER_BIN.exists(), f"未编译 {HELPER_BIN}")
+        extra_dir = self.root / "tools_pnpm"
+        extra_dir.mkdir(parents=True, exist_ok=True)
+        unconnected_extra = self.root / "unconnected_tools"
+        unconnected_extra.mkdir(parents=True, exist_ok=True)
+        plist_path = self.root / "multi_folder.plist"
+        bms = self._make_macos_bookmarks([self.parent_a, extra_dir])
+        with plist_path.open("wb") as f:
+            plistlib.dump({"user1_connected_folders_bookmarks": bms}, f)
+        acct_path = self.root / "account_config_multi"
+        acct_path.write_bytes(self._encode_account_config("user1"))
+
+        env = os.environ.copy()
+        env["GEMINI_APP_RUN_PLIST"] = str(plist_path)
+        env["GEMINI_APP_RUN_ACCOUNT_CONFIG"] = str(acct_path)
+        env.pop("GEMINI_APP_RUN_USER_ALIAS", None)
+
+        res = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a), "--extra-dir", str(extra_dir)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+        data = json.loads(res.stdout.strip())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["folder_mode"], "parent")
+        self.assertEqual(data["mount_dir"], os.path.realpath(str(self.parent_a)))
+        self.assertEqual(
+            data["mount_dirs"],
+            [os.path.realpath(str(self.parent_a)), os.path.realpath(str(extra_dir))],
+        )
+
+        # 未连接的附加目录应标记 folder_mode=unconnected 且 mount_dirs=[]
+        res_bad = subprocess.run(
+            [str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a), "--extra-dir", str(unconnected_extra)],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(res_bad.returncode, 0, (res_bad.stdout, res_bad.stderr))
+        bad_data = json.loads(res_bad.stdout.strip())
+        self.assertTrue(bad_data["ok"])
+        self.assertEqual(bad_data["folder_mode"], "unconnected")
+        self.assertEqual(bad_data["mount_dirs"], [])
+        self.assertIn("附加目录", bad_data.get("message", ""))
+
+    def test_multi_folder_pool_matching_pruning_and_cli_dispatch(self):
+        """多目录槽位匹配、分桶淘汰、prepare-pool / pool-free / dispatch / 复用保留 mount_dirs 与环境变量均正常。"""
+        extra_dir = self.root / "pnpm_tools"
+        extra_dir.mkdir(parents=True, exist_ok=True)
+        env = self._base_env(connected=[self.parent_a, extra_dir])
+
+        # 1) prepare-pool 带 --extra-dir 记录 mount_dirs
+        p_prep = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--extra-dir", str(extra_dir), "--count", "1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_prep.returncode, 0, (p_prep.stdout, p_prep.stderr))
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        cid_multi = next(iter(pool["conversations"].keys()))
+        self.assertEqual(
+            pool["conversations"][cid_multi]["mount_dirs"],
+            [os.path.realpath(str(self.parent_a)), os.path.realpath(str(extra_dir))],
+        )
+
+        # 2) 再建一个单目录槽位，校验 pool-free 与 pool_candidates_for_mount 语义
+        p_prep_single = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--count", "1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_prep_single.returncode, 0, (p_prep_single.stdout, p_prep_single.stderr))
+
+        p_free_multi = subprocess.run(
+            [str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--extra-dir", str(extra_dir), "--json"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_free_multi.returncode, 0, (p_free_multi.stdout, p_free_multi.stderr))
+        free_multi = json.loads(p_free_multi.stdout)
+        # 仅命中多目录槽位，绝不包含缺少 extra_dir 的单目录槽位
+        self.assertEqual(free_multi["free_conv_ids"], [cid_multi], free_multi)
+
+        # 3) 单目录查询优先命中完全匹配的单目录槽位，次选超集多目录槽位
+        p_free_single = subprocess.run(
+            [str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--json"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_free_single.returncode, 0, (p_free_single.stdout, p_free_single.stderr))
+        free_single = json.loads(p_free_single.stdout)
+        self.assertEqual(len(free_single["free_conv_ids"]), 2, free_single)
+        self.assertNotEqual(free_single["free_conv_ids"][0], cid_multi)
+        self.assertEqual(free_single["free_conv_ids"][1], cid_multi)
+
+        # 4) 派发带 --extra-dir：向 helper 传递 --extra-mount-dir、排除单目录槽位、prompt 包含附加目录路径
+        p_run = subprocess.run(
+            [
+                str(CLI_BIN), "--dir", str(self.child_a),
+                "--extra-dir", str(extra_dir),
+                "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2",
+            ],
+            env={**env, "FAKE_CONV_ID": cid_multi, "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_run.returncode, 0, (p_run.stdout, p_run.stderr))
+        disp_logs = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(disp_logs), 1, disp_logs)
+        self.assertEqual(disp_logs[0]["extra_mount_dirs"], [os.path.realpath(str(extra_dir))])
+        self.assertEqual(disp_logs[0]["preferred_convs"], [cid_multi])
+        self.assertIn(os.path.realpath(str(extra_dir)), disp_logs[0]["prompt"])
+
+        # 5) 不传 --extra-dir 复用多目录超集槽位时，不得抹掉槽位原有的 mount_dirs
+        pool_now = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        for k in list(pool_now["conversations"].keys()):
+            if k != cid_multi:
+                del pool_now["conversations"][k]
+        (self.state_dir / "conv_pool.json").write_text(json.dumps(pool_now, ensure_ascii=False), encoding="utf-8")
+
+        p_reuse = subprocess.run(
+            [str(CLI_BIN), "--dir", str(self.child_a), "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2"],
+            env={**env, "FAKE_CONV_ID": cid_multi, "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_reuse.returncode, 0, (p_reuse.stdout, p_reuse.stderr))
+        pool_after = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            pool_after["conversations"][cid_multi]["mount_dirs"],
+            [os.path.realpath(str(self.parent_a)), os.path.realpath(str(extra_dir))],
+        )
+
+        # 6) GEMINI_APP_RUN_EXTRA_DIRS 环境变量默认生效 + prune_idle_pool_entries 分桶互不淘汰
+        p_env = subprocess.run(
+            [str(CLI_BIN), "resolve-mount", "--dir", str(self.child_a), "--json"],
+            env={**env, "GEMINI_APP_RUN_EXTRA_DIRS": str(extra_dir)},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_env.returncode, 0, (p_env.stdout, p_env.stderr))
+        env_data = json.loads(p_env.stdout)
+        self.assertEqual(
+            env_data["mount_dirs"],
+            [os.path.realpath(str(self.parent_a)), os.path.realpath(str(extra_dir))],
+        )
+
+        mod = self._load_cli_module(self.state_dir)
+        test_pool = {
+            "conversations": {
+                "c_s1": {"mount_dir": str(self.parent_a), "mount_dirs": [str(self.parent_a)], "status": "idle", "last_used_ts": 10},
+                "c_s2": {"mount_dir": str(self.parent_a), "mount_dirs": [str(self.parent_a)], "status": "idle", "last_used_ts": 20},
+                "c_m1": {"mount_dir": str(self.parent_a), "mount_dirs": [str(self.parent_a), str(extra_dir)], "status": "idle", "last_used_ts": 15},
+            }
+        }
+        pruned = mod.prune_idle_pool_entries(test_pool, max_idle_per_mount=1)
+        self.assertEqual(pruned, 1)
+        self.assertEqual(set(test_pool["conversations"].keys()), {"c_s2", "c_m1"})
+
+    def test_mcp_server_extra_dirs_schema_and_forwarding(self):
+        """mcp_server.py 在 dispatch / followup schema 暴露 extra_dirs 并转发为 --extra-dir 参数。"""
+        import mcp_server
+
+        list_resp = mcp_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        tools = {t["name"]: t for t in list_resp["result"]["tools"]}
+        self.assertIn("extra_dirs", tools["dispatch"]["inputSchema"]["properties"])
+        self.assertIn("extra_dirs", tools["followup"]["inputSchema"]["properties"])
+
+        captured_cmds = []
+        orig_run = mcp_server.subprocess.run
+
+        class FakeProc:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, **_kwargs):
+            captured_cmds.append(cmd)
+            return FakeProc()
+
+        mcp_server.subprocess.run = fake_run
+        try:
+            mcp_server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch",
+                    "arguments": {
+                        "dir": str(self.child_a),
+                        "extra_dirs": ["/Users/dinghao/Library/pnpm", "/opt/homebrew"],
+                        "brief_text": "hello",
+                        "timeout": 5,
+                    },
+                },
+            })
+            mcp_server.handle_request({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "followup",
+                    "arguments": {
+                        "conv_id": "sidebar.conversation.c_1",
+                        "dir": str(self.child_a),
+                        "extra_dirs": ["/Users/dinghao/Library/pnpm"],
+                        "text": "more",
+                    },
+                },
+            })
+        finally:
+            mcp_server.subprocess.run = orig_run
+
+        self.assertEqual(len(captured_cmds), 2)
+        self.assertIn("--extra-dir", captured_cmds[0])
+        self.assertEqual(
+            [captured_cmds[0][i + 1] for i in range(len(captured_cmds[0]) - 1) if captured_cmds[0][i] == "--extra-dir"],
+            ["/Users/dinghao/Library/pnpm", "/opt/homebrew"],
+        )
+        self.assertEqual(
+            [captured_cmds[1][i + 1] for i in range(len(captured_cmds[1]) - 1) if captured_cmds[1][i] == "--extra-dir"],
+            ["/Users/dinghao/Library/pnpm"],
+        )
 
 
 if __name__ == "__main__":

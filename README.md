@@ -50,6 +50,7 @@ Gemini.app 的任务（Task）模式目前**不支持单独调节思考强度（
   2. 实时检查侧边栏「进行中 / 需要注意」状态与正文 `stop_button`，绝不打断在跑任务或借用用户私聊。
   3. 完整规范路径消歧，区分同名目录（如 `~/work` 与 `~/Projects/work`）。
   4. 独立 `.gemini-task/<task_id>/` 交接目录 + 强制新任务隔离声明。
+- **多目录同时挂载（`--extra-dir`）**：原生支持在一个 Gemini.app 任务会话中同时勾选多个已连接目录（例如主项目目录 + Node/pnpm 工具目录或共享依赖库），支持命令行重复传 `--extra-dir`、环境变量 `GEMINI_APP_RUN_EXTRA_DIRS` 与 MCP `extra_dirs` 参数；复用池自动区分单目录与多目录槽位。
 - **多账号隔离支持**：自动读取 `~/Library/Application Support/com.google.GeminiMacOS/account_config` 中当前激活的账号别名（`user1` / `user2` / `user3`），严格只读当前账号已连接目录，不串读其他账号书签；也支持 `GEMINI_APP_RUN_USER_ALIAS` 显式覆盖。
 - **多件并发与长任务自愈**：仅 UI 投递瞬间串行持锁，发完即刻释放并在服务端并发运行；自动点击标准工具确认卡（`要运行吗` / `Do you want to run`）；对话提前停止无 `DONE` 时自动续跑；响应明显变慢时自动重启恢复。
 - **开箱即用的 macOS 兼容**：
@@ -149,8 +150,8 @@ bash scripts/doctor.sh
 
 | MCP 工具 | 参数 | 用途 |
 | :--- | :--- | :--- |
-| `dispatch` | `dir`, `brief_text`, `timeout`（分钟，默认 `15`） | 派发新任务并等待完成，返回 `{ result_path, conv_id, result }` |
-| `followup` | `conv_id`, `dir`, `text`, `timeout` | 在同一对话 `conv_id` 内追问续做 |
+| `dispatch` | `dir`, `brief_text`, `extra_dirs`（可选数组）, `timeout`（分钟，默认 `15`） | 派发新任务并等待完成，返回 `{ result_path, conv_id, result }` |
+| `followup` | `conv_id`, `dir`, `text`, `extra_dirs`（可选数组）, `timeout` | 在同一对话 `conv_id` 内追问续做 |
 | `status` | `all`（布尔值，默认 `false`） | 查看当前在跑与历史任务状态 |
 
 ### 方式 B：通过 CLI 直接调用（`geminidock` / `gemini-app-run`）
@@ -159,13 +160,17 @@ bash scripts/doctor.sh
 # 1. 派一件活并等待结果（退出码 0 时 stdout 最后一行打印 result.md 绝对路径）
 geminidock --dir ~/projects/my-app --brief examples/brief-template.md --timeout 20
 
+# 1b. 同时挂载多个目录（如项目目录 + 工具链/依赖目录；需先在 Gemini App 中连接这些目录）
+geminidock prepare-pool --dir ~/projects/my-app --extra-dir ~/Library/pnpm --count 1
+geminidock --dir ~/projects/my-app --extra-dir ~/Library/pnpm --brief examples/brief-template.md --timeout 20
+
 # 2. 在同一对话里追问
 geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md
 
 # 3. 查状态 / 查槽位 / 查挂载 / 环境自检
 geminidock status --all
 geminidock pool-status
-geminidock resolve-mount --dir ~/projects/my-app
+geminidock resolve-mount --dir ~/projects/my-app --extra-dir ~/Library/pnpm
 geminidock check
 ```
 

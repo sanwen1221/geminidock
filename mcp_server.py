@@ -48,6 +48,11 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                "extra_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：同时挂载到同一会话的附加文件夹绝对路径列表",
+                },
                 "brief_text": {"type": "string", "description": "任务书正文内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
             },
@@ -62,6 +67,11 @@ TOOLS = [
             "properties": {
                 "conv_id": {"type": "string", "description": "要追问的会话 ID"},
                 "dir": {"type": "string", "description": "目标项目文件夹绝对路径"},
+                "extra_dirs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "可选：同时挂载到同一会话的附加文件夹绝对路径列表",
+                },
                 "text": {"type": "string", "description": "追问内容"},
                 "timeout": {"type": "number", "description": "超时时间（分钟），默认 15", "default": 15},
             },
@@ -95,12 +105,22 @@ def _find_conv_id_for_result(result_path: str) -> str:
     return ""
 
 
-def _run_dispatch(project_dir: str, brief_text: str, timeout: float, conv_id: str = "") -> dict:
+def _run_dispatch(
+    project_dir: str,
+    brief_text: str,
+    timeout: float,
+    conv_id: str = "",
+    extra_dirs: list[str] | None = None,
+) -> dict:
     with tempfile.NamedTemporaryFile("w", suffix=".md", prefix="mcp-brief-", delete=False, encoding="utf-8") as tf:
         tf.write(brief_text)
         brief_path = tf.name
     try:
         cmd = [str(CLI_BIN), "--dir", project_dir, "--brief", brief_path, "--timeout", str(timeout)]
+        for extra in (extra_dirs or []):
+            s = str(extra or "").strip()
+            if s:
+                cmd.extend(["--extra-dir", s])
         if conv_id:
             cmd.extend(["--conv-id", conv_id])
         proc = subprocess.run(cmd, capture_output=True, text=True, env=_subprocess_env())
@@ -163,9 +183,20 @@ def handle_request(req: dict) -> dict | None:
         name = params.get("name")
         args = params.get("arguments") or {}
         if name == "dispatch":
-            res = _run_dispatch(args["dir"], args["brief_text"], float(args.get("timeout", 15)))
+            res = _run_dispatch(
+                args["dir"],
+                args["brief_text"],
+                float(args.get("timeout", 15)),
+                extra_dirs=args.get("extra_dirs"),
+            )
         elif name == "followup":
-            res = _run_dispatch(args["dir"], args["text"], float(args.get("timeout", 15)), conv_id=args["conv_id"])
+            res = _run_dispatch(
+                args["dir"],
+                args["text"],
+                float(args.get("timeout", 15)),
+                conv_id=args["conv_id"],
+                extra_dirs=args.get("extra_dirs"),
+            )
         elif name == "status":
             res = _run_status(bool(args.get("all", False)))
         else:

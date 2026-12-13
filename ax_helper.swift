@@ -66,6 +66,7 @@ struct JSONResult: Codable {
     var error: String?
     var folder_mode: String?
     var mount_dir: String?
+    var mount_dirs: [String]?
     var target_dir: String?
     var foreground_sec: Double?
     var prev_app: String?
@@ -549,14 +550,55 @@ func hasRemoveFolderButton(_ mw: AXUIElement) -> Bool {
     }) != nil
 }
 
-func hasExactFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
-    guard hasRemoveFolderButton(mw) else { return false }
+func parseFolderChipLabel(_ text: String) -> (base: String, count: Int) {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let range = trimmed.range(of: #" \+(\d+)$"#, options: .regularExpression) {
+        let plusPart = trimmed[range].dropFirst(2) // drop " +"
+        if let extra = Int(plusPart), extra >= 1 {
+            let base = String(trimmed[..<range.lowerBound])
+            if !base.isEmpty {
+                return (base, 1 + extra)
+            }
+        }
+    }
+    return (trimmed, trimmed.isEmpty ? 0 : 1)
+}
+
+func folderChipMatches(desc: String, help: String, expectedBases: [String], allowSuperset: Bool = true) -> Bool {
+    guard !desc.isEmpty, desc == help, !expectedBases.isEmpty else { return false }
+    let parsed = parseFolderChipLabel(desc)
+    guard parsed.count > 0 else { return false }
+    if expectedBases.count == 1 {
+        if parsed.count == 1 {
+            return parsed.base == expectedBases[0]
+        }
+        return allowSuperset && parsed.base == expectedBases[0]
+    }
+    if parsed.count < expectedBases.count {
+        return false
+    }
+    if !allowSuperset && parsed.count != expectedBases.count {
+        return false
+    }
+    return expectedBases.contains(parsed.base)
+}
+
+func findSelectedFolderChipButton(_ mw: AXUIElement, expectedBases: [String], allowSuperset: Bool = true) -> AXUIElement? {
+    guard hasRemoveFolderButton(mw) else { return nil }
     return axFind(mw, maxDepth: 15, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
-        return d == expectedName && h == expectedName
-    }) != nil
+        return folderChipMatches(desc: d, help: h, expectedBases: expectedBases, allowSuperset: allowSuperset)
+    })
+}
+
+func hasExactFolderChip(_ mw: AXUIElement, expectedName: String, allowSuperset: Bool = true) -> Bool {
+    return findSelectedFolderChipButton(mw, expectedBases: [expectedName], allowSuperset: allowSuperset) != nil
+}
+
+func hasExactFolderChips(_ mw: AXUIElement, expectedBases: [String], allowSuperset: Bool = true) -> Bool {
+    return findSelectedFolderChipButton(mw, expectedBases: expectedBases, allowSuperset: allowSuperset) != nil
 }
 
 func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
@@ -564,7 +606,20 @@ func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
-        return (d == expectedName && h == expectedName) || h == "移除此选择" || h == "Remove this selection"
+        return folderChipMatches(desc: d, help: h, expectedBases: [expectedName], allowSuperset: true) ||
+               h == "移除此选择" || h == "Remove this selection"
+    }) != nil
+}
+
+func hasSelectedFolderChipCount(_ mw: AXUIElement, expectedBases: [String], expectedCount: Int) -> Bool {
+    guard hasRemoveFolderButton(mw) else { return false }
+    return axFind(mw, maxDepth: 15, pred: { el in
+        guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
+        let d = axString(el, kAXDescriptionAttribute)
+        let h = axString(el, kAXHelpAttribute)
+        guard !d.isEmpty, d == h else { return false }
+        let parsed = parseFolderChipLabel(d)
+        return parsed.count >= expectedCount && expectedBases.contains(parsed.base)
     }) != nil
 }
 
@@ -703,9 +758,11 @@ func collectNonSidebarTexts(_ el: AXUIElement, maxDepth: Int = 20, depth: Int = 
     }
 }
 
-func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allConnected: [String]) -> Bool {
-    let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
-    guard hasExactFolderChip(mw, expectedName: mountBase) else { return false }
+func conversationMatchesMountDirs(_ mw: AXUIElement, mountDirs: [String], allConnected: [String]) -> Bool {
+    guard let mountCanonical = mountDirs.first else { return false }
+    let expectedBases = mountDirs.map { URL(fileURLWithPath: $0).lastPathComponent }
+    let mountBase = expectedBases[0]
+    guard hasExactFolderChips(mw, expectedBases: expectedBases, allowSuperset: true) else { return false }
 
     var texts: [String] = []
     collectNonSidebarTexts(mw, maxDepth: 20, out: &texts)
@@ -725,13 +782,21 @@ func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allC
         other != mountCanonical && URL(fileURLWithPath: other).lastPathComponent == mountBase
     }
 
-    let mountMarkers = [
-        mountCanonical + "/",
-        mountCanonical + "）",
-        mountCanonical + ")",
-        "mount=" + mountCanonical,
-    ]
-    let hasPositivePath = mountMarkers.contains { joined.contains($0) }
+    func bodyContainsMountPath(_ path: String) -> Bool {
+        let markers = [
+            path + "/",
+            path + "）",
+            path + ")",
+            path + ",",
+            path + "，",
+            path + "；",
+            "mount=" + path,
+            "extra_mounts=" + path,
+        ]
+        return markers.contains { joined.contains($0) } || joined.contains(path)
+    }
+
+    let hasPositivePath = bodyContainsMountPath(mountCanonical)
 
     for other in sameBaseOthers {
         let otherMarkers = [
@@ -745,11 +810,24 @@ func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allC
         }
     }
 
-    if !sameBaseOthers.isEmpty {
+    if !sameBaseOthers.isEmpty && !hasPositivePath {
         // 同名目录消歧：必须命中完整路径证据，防止挂错目录
-        return hasPositivePath
+        return false
+    }
+
+    // 若请求多个挂载目录，确认所有附加目录路径也已在该会话正文中出现
+    if mountDirs.count > 1 {
+        for extra in mountDirs.dropFirst() {
+            if !bodyContainsMountPath(extra) {
+                return false
+            }
+        }
     }
     return true
+}
+
+func conversationMatchesMountDir(_ mw: AXUIElement, mountCanonical: String, allConnected: [String]) -> Bool {
+    return conversationMatchesMountDirs(mw, mountDirs: [mountCanonical], allConnected: allConnected)
 }
 
 func conversationBodyHasMountPath(_ mw: AXUIElement, mountCanonical: String) -> Bool {
@@ -760,6 +838,8 @@ func conversationBodyHasMountPath(_ mw: AXUIElement, mountCanonical: String) -> 
         mountCanonical + "/",
         mountCanonical + "）",
         mountCanonical + ")",
+        mountCanonical + ",",
+        mountCanonical + "，",
         "mount=" + mountCanonical,
     ]
     return mountMarkers.contains { joined.contains($0) }
@@ -963,10 +1043,11 @@ struct ReuseSelectionOutcome {
     var error: String?
 }
 
-/// 纯零弹窗复用已挂载指定父目录的空闲会话：只做 AXPress 侧边栏切换与 AX 校验，绝不触发 ConnectedFolderNSMenu。
+/// 纯零弹窗复用已挂载指定目录集合的空闲会话：只做 AXPress 侧边栏切换与 AX 校验，绝不触发 ConnectedFolderNSMenu。
 func selectReusableMountedConversation(
     _ axApp: AXUIElement,
     mountCanonical: String,
+    extraMountsCanonical: [String] = [],
     preferredConvIds: [String],
     excludedConvIds: Set<String>
 ) -> ReuseSelectionOutcome {
@@ -974,7 +1055,8 @@ func selectReusableMountedConversation(
         return ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, error: "未能展开或读取 Gemini 侧边栏会话列表")
     }
 
-    let mountBase = URL(fileURLWithPath: mountCanonical).lastPathComponent
+    let requestedMounts = [mountCanonical] + extraMountsCanonical.filter { $0 != mountCanonical }
+    let expectedBases = requestedMounts.map { URL(fileURLWithPath: $0).lastPathComponent }
     let allConnected = readAuthorizedConnectedFolders()
     let allItems = listSidebarConversations(mw)
     var byId: [String: SidebarConvItem] = [:]
@@ -1055,21 +1137,22 @@ func selectReusableMountedConversation(
             continue
         }
         if cand.registered {
-            if hasExactFolderChip(wCheck, expectedName: mountBase) {
+            if hasExactFolderChips(wCheck, expectedBases: expectedBases, allowSuperset: true) {
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
             }
         } else {
-            if conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) {
+            if conversationMatchesMountDirs(wCheck, mountDirs: requestedMounts, allConnected: allConnected) {
                 return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
             }
         }
     }
 
+    let extraHint = extraMountsCanonical.map { " --extra-dir \($0)" }.joined()
     return ReuseSelectionOutcome(
         ok: false,
         convId: nil,
         skippedBusyCount: skippedBusy,
-        error: "未找到已挂载 \(mountCanonical) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
+        error: "未找到已挂载 \(requestedMounts.joined(separator: " + ")) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)\(extraHint)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
     )
 }
 
@@ -1137,12 +1220,13 @@ func startNewTask(_ axApp: AXUIElement, _ mw: AXUIElement) -> Bool {
 
 func withBackgroundFolderMenu<T>(
     _ axApp: AXUIElement,
+    triggerButton: AXUIElement? = nil,
     _ handler: (AXUIElement, [AXUIElement]) -> (result: T, keepOpenForOpenPanel: Bool)
 ) -> (ok: Bool, value: T?, error: String?) {
     guard let mw = getMainWindow(axApp) else {
         return (false, nil, "未找到 Gemini 主窗口")
     }
-    guard let folderBtn = findFolderButton(mw) else {
+    guard let folderBtn = triggerButton ?? findFolderButton(mw) else {
         return (false, nil, "未在任务模式界面找到「文件夹」按钮")
     }
 
@@ -1194,11 +1278,17 @@ func withBackgroundFolderMenu<T>(
     return (true, val, nil)
 }
 
-func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (ok: Bool, error: String?) {
+func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBases: [String], expectedCount: Int) -> (ok: Bool, error: String?) {
+    let checkReady: (AXUIElement) -> Bool = { w in
+        if expectedCount <= 1, let first = expectedBases.first {
+            return hasSelectedFolderChip(w, expectedName: first)
+        }
+        return hasSelectedFolderChipCount(w, expectedBases: expectedBases, expectedCount: expectedCount)
+    }
     var sheetEl: AXUIElement? = nil
     _ = waitUntil(timeoutSec: 3.0, intervalMs: 60) {
         guard let w = getMainWindow(axApp) else { return false }
-        if hasSelectedFolderChip(w, expectedName: expectedBase) { return true }
+        if checkReady(w) { return true }
         if let sh = axFind(w, maxDepth: 4, pred: { axString($0, kAXRoleAttribute) == "AXSheet" }) {
             sheetEl = sh
             return true
@@ -1219,7 +1309,7 @@ func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (o
             axPress(allowBtn)
             _ = waitUntil(timeoutSec: 3.0, intervalMs: 60) {
                 guard let w = getMainWindow(axApp) else { return false }
-                return hasSelectedFolderChip(w, expectedName: expectedBase)
+                return checkReady(w)
             }
         } else {
             if let okAlertBtn = axFind(sheet, maxDepth: 6, pred: { axString($0, kAXRoleAttribute) == "AXButton" }) {
@@ -1229,16 +1319,22 @@ func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (o
         }
     }
 
-    guard let finalW = getMainWindow(axApp), hasSelectedFolderChip(finalW, expectedName: expectedBase) else {
-        return (false, "选择文件夹「\(expectedBase)」后界面未确认挂载")
+    guard let finalW = getMainWindow(axApp), checkReady(finalW) else {
+        let label = expectedBases.last ?? ""
+        return (false, "选择文件夹「\(label)」后界面未确认挂载（期望共 \(expectedCount) 个文件夹）")
     }
     return (true, nil)
+}
+
+func handleAllowSheetIfPresent(_ axApp: AXUIElement, expectedBase: String) -> (ok: Bool, error: String?) {
+    return handleAllowSheetIfPresent(axApp, expectedBases: [expectedBase], expectedCount: 1)
 }
 
 struct FolderConnectOutcome {
     var ok: Bool
     var mode: String
     var mountDir: String
+    var mountDirs: [String] = []
     var foregroundSec: Double
     var prevAppName: String
     var error: String?
@@ -1361,81 +1457,150 @@ func restoreDesktopAfterFolderMenu(
     return (!executed.isEmpty || planned.isEmpty, executed, elapsed)
 }
 
-/// 仅用于显式一次性 prepare-pool 建槽或显式传 --allow-folder-menu。
-func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
-    let targetCanonical = canonicalPath(targetDir)
+/// 仅用于显式一次性 prepare-pool 建槽或显式传 --allow-folder-menu；支持单目录及多目录顺序勾选挂载。
+func connectFoldersViaMenu(
+    _ axApp: AXUIElement,
+    primaryTargetDir: String,
+    preferredPrimaryMountDir: String?,
+    extraTargetDirs: [String] = [],
+    preferredExtraMountDirs: [String] = []
+) -> FolderConnectOutcome {
+    let targetCanonical = canonicalPath(primaryTargetDir)
     let prevName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
     let authorizedSet = Set(readAuthorizedConnectedFolders())
 
     struct MenuPick {
         var matchedPath: String?
+        var alreadyChecked: Bool = false
         var pressErr: AXError = .failure
         var availablePaths: [String] = []
     }
 
-    let menuRes = withBackgroundFolderMenu(axApp) { menu, items -> (MenuPick, Bool) in
-        var pathToItem: [(path: String, item: AXUIElement)] = []
-        for it in items {
-            let val = axString(it, kAXValueAttribute)
-            if val.isEmpty { continue }
-            let canon = canonicalPath(val)
-            pathToItem.append((canon, it))
-        }
+    // 构造需要依次挂载的 (targetDir, preferredMountDir) 列表，保持主目录第一位并去重。
+    var requests: [(target: String, preferred: String?)] = [(targetCanonical, preferredPrimaryMountDir)]
+    var seenTargets: Set<String> = [preferredPrimaryMountDir.map { canonicalPath($0) } ?? targetCanonical]
+    for (idx, rawExtra) in extraTargetDirs.enumerated() {
+        let extraCanon = canonicalPath(rawExtra)
+        let prefExtra = idx < preferredExtraMountDirs.count && !preferredExtraMountDirs[idx].isEmpty
+            ? canonicalPath(preferredExtraMountDirs[idx])
+            : nil
+        let dedupKey = prefExtra ?? extraCanon
+        if seenTargets.contains(dedupKey) { continue }
+        seenTargets.insert(dedupKey)
+        requests.append((extraCanon, prefExtra))
+    }
 
-        var chosen: (path: String, item: AXUIElement)? = nil
-        if let pref = preferredMountDir, !pref.isEmpty {
-            let prefCanon = canonicalPath(pref)
-            chosen = pathToItem.first(where: { $0.path == prefCanon })
-        }
-        if chosen == nil {
-            let candidates: [(path: String, item: AXUIElement)] = pathToItem.filter { pair in
-                guard isPath(targetCanonical, under: pair.path) else { return false }
-                if !authorizedSet.isEmpty {
-                    return authorizedSet.contains(pair.path)
-                }
-                return pair.path == targetCanonical
+    var attachedPaths: [String] = []
+    var attachedBases: [String] = []
+    var primaryMode = "exact"
+
+    for (idx, req) in requests.enumerated() {
+        var triggerBtn: AXUIElement? = nil
+        if idx > 0 {
+            guard let wNow = getMainWindow(axApp),
+                  let chipBtn = findSelectedFolderChipButton(wNow, expectedBases: attachedBases, allowSuperset: true) else {
+                return FolderConnectOutcome(
+                    ok: false,
+                    mode: "",
+                    mountDir: attachedPaths.first ?? "",
+                    mountDirs: attachedPaths,
+                    foregroundSec: 0,
+                    prevAppName: prevName,
+                    error: "已挂载 \(attachedBases.joined(separator: ", "))，但未找到用于追加第 \(idx + 1) 个文件夹（\(req.target)）的目录芯片按钮"
+                )
             }
-            chosen = candidates.max(by: { $0.path.count < $1.path.count })
+            triggerBtn = chipBtn
         }
 
-        if let pick = chosen {
-            let err = axPress(pick.item)
-            return (MenuPick(matchedPath: pick.path, pressErr: err, availablePaths: pathToItem.map { $0.path }), true)
-        } else {
-            axCancel(menu)
-            return (MenuPick(matchedPath: nil, pressErr: .failure, availablePaths: pathToItem.map { $0.path }), false)
+        let menuRes = withBackgroundFolderMenu(axApp, triggerButton: triggerBtn) { menu, items -> (MenuPick, Bool) in
+            var pathToItem: [(path: String, item: AXUIElement)] = []
+            for it in items {
+                let val = axString(it, kAXValueAttribute)
+                if val.isEmpty { continue }
+                let canon = canonicalPath(val)
+                pathToItem.append((canon, it))
+            }
+
+            var chosen: (path: String, item: AXUIElement)? = nil
+            if let pref = req.preferred, !pref.isEmpty {
+                let prefCanon = canonicalPath(pref)
+                chosen = pathToItem.first(where: { $0.path == prefCanon })
+            }
+            if chosen == nil {
+                let candidates: [(path: String, item: AXUIElement)] = pathToItem.filter { pair in
+                    guard isPath(req.target, under: pair.path) else { return false }
+                    if !authorizedSet.isEmpty {
+                        return authorizedSet.contains(pair.path)
+                    }
+                    return pair.path == req.target
+                }
+                chosen = candidates.max(by: { $0.path.count < $1.path.count })
+            }
+
+            if let pick = chosen {
+                let markChar = axString(pick.item, "AXMenuItemMarkChar")
+                if !markChar.isEmpty {
+                    axCancel(menu)
+                    return (MenuPick(matchedPath: pick.path, alreadyChecked: true, pressErr: .success, availablePaths: pathToItem.map { $0.path }), false)
+                }
+                let err = axPress(pick.item)
+                return (MenuPick(matchedPath: pick.path, alreadyChecked: false, pressErr: err, availablePaths: pathToItem.map { $0.path }), true)
+            } else {
+                axCancel(menu)
+                return (MenuPick(matchedPath: nil, alreadyChecked: false, pressErr: .failure, availablePaths: pathToItem.map { $0.path }), false)
+            }
+        }
+
+        guard menuRes.ok, let pick = menuRes.value else {
+            return FolderConnectOutcome(ok: false, mode: "", mountDir: attachedPaths.first ?? "", mountDirs: attachedPaths, foregroundSec: 0, prevAppName: prevName, error: menuRes.error)
+        }
+
+        guard let matchedPath = pick.matchedPath else {
+            let authList = authorizedSet.sorted().joined(separator: ", ")
+            let menuList = pick.availablePaths.joined(separator: ", ")
+            return FolderConnectOutcome(
+                ok: false,
+                mode: "unconnected",
+                mountDir: attachedPaths.first ?? "",
+                mountDirs: attachedPaths,
+                foregroundSec: 0,
+                prevAppName: prevName,
+                error: "目标目录 \(req.target) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先在 Gemini「设置 -> 已连接的文件夹」添加目录后重试。"
+            )
+        }
+
+        if pick.pressErr != .success {
+            return FolderConnectOutcome(ok: false, mode: "", mountDir: attachedPaths.first ?? matchedPath, mountDirs: attachedPaths, foregroundSec: 0, prevAppName: prevName, error: "点选文件夹菜单项失败（AXError \(pick.pressErr.rawValue)）")
+        }
+
+        if attachedPaths.contains(matchedPath) {
+            continue
+        }
+        let mountBase = URL(fileURLWithPath: matchedPath).lastPathComponent
+        let nextPaths = attachedPaths + [matchedPath]
+        let nextBases = attachedBases + [mountBase]
+        if !pick.alreadyChecked {
+            let confirm = handleAllowSheetIfPresent(axApp, expectedBases: nextBases, expectedCount: nextPaths.count)
+            if !confirm.ok {
+                return FolderConnectOutcome(ok: false, mode: "", mountDir: nextPaths.first ?? matchedPath, mountDirs: attachedPaths, foregroundSec: 0, prevAppName: prevName, error: confirm.error)
+            }
+        }
+        attachedPaths = nextPaths
+        attachedBases = nextBases
+        if idx == 0 {
+            primaryMode = (matchedPath == targetCanonical) ? "exact" : "parent"
+        }
+        if idx + 1 < requests.count {
+            usleep(120_000) // 等待目录芯片刷新后再打开菜单勾选下一个文件夹
         }
     }
 
-    guard menuRes.ok, let pick = menuRes.value else {
-        return FolderConnectOutcome(ok: false, mode: "", mountDir: "", foregroundSec: 0, prevAppName: prevName, error: menuRes.error)
-    }
+    let primaryMount = attachedPaths.first ?? ""
+    return FolderConnectOutcome(ok: true, mode: primaryMode, mountDir: primaryMount, mountDirs: attachedPaths, foregroundSec: 0.0, prevAppName: prevName, error: nil)
+}
 
-    guard let matchedPath = pick.matchedPath else {
-        let authList = authorizedSet.sorted().joined(separator: ", ")
-        let menuList = pick.availablePaths.joined(separator: ", ")
-        return FolderConnectOutcome(
-            ok: false,
-            mode: "unconnected",
-            mountDir: "",
-            foregroundSec: 0,
-            prevAppName: prevName,
-            error: "目标目录 \(targetCanonical) 不在任何已连接父目录内（当前已授权：\(authList.isEmpty ? "无" : authList)；菜单项：\(menuList.isEmpty ? "空" : menuList)）。请先在 Gemini「设置 -> 已连接的文件夹」添加父目录后重试。"
-        )
-    }
-
-    if pick.pressErr != .success {
-        return FolderConnectOutcome(ok: false, mode: "", mountDir: matchedPath, foregroundSec: 0, prevAppName: prevName, error: "点选文件夹菜单项失败（AXError \(pick.pressErr.rawValue)）")
-    }
-
-    let mountBase = URL(fileURLWithPath: matchedPath).lastPathComponent
-    let confirm = handleAllowSheetIfPresent(axApp, expectedBase: mountBase)
-    if !confirm.ok {
-        return FolderConnectOutcome(ok: false, mode: "", mountDir: matchedPath, foregroundSec: 0, prevAppName: prevName, error: confirm.error)
-    }
-
-    let mode = (matchedPath == targetCanonical) ? "exact" : "parent"
-    return FolderConnectOutcome(ok: true, mode: mode, mountDir: matchedPath, foregroundSec: 0.0, prevAppName: prevName, error: nil)
+func connectFolderViaMenu(_ axApp: AXUIElement, targetDir: String, preferredMountDir: String?) -> FolderConnectOutcome {
+    return connectFoldersViaMenu(axApp, primaryTargetDir: targetDir, preferredPrimaryMountDir: preferredMountDir)
 }
 
 // MARK: - Background Backup Limit Prompt Dismissal
@@ -1663,10 +1828,14 @@ guard let cmd = args.first else {
 
 if cmd == "resolve-mount" {
     var targetDir = ""
+    var extraDirs: [String] = []
     var i = 1
     while i < args.count {
         if args[i] == "--dir", i + 1 < args.count {
             targetDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--extra-dir", i + 1 < args.count {
+            extraDirs.append(args[i + 1])
             i += 2
         } else {
             i += 1
@@ -1679,13 +1848,45 @@ if cmd == "resolve-mount" {
     let activeUserAlias = resolveActiveUserAlias()
     let connected = readAuthorizedConnectedFolders(activeUserAlias: activeUserAlias)
     if let best = findBestConnectedRoot(targetCanonical: absDir, roots: connected) {
+        var resolvedAll: [String] = [best]
+        var seenResolved: Set<String> = [best]
+        var unconnectedExtras: [String] = []
+        for rawExtra in extraDirs {
+            let extraCanon = canonicalPath(rawExtra)
+            if let extraRoot = findBestConnectedRoot(targetCanonical: extraCanon, roots: connected) {
+                if !seenResolved.contains(extraRoot) {
+                    seenResolved.insert(extraRoot)
+                    resolvedAll.append(extraRoot)
+                }
+            } else {
+                unconnectedExtras.append(extraCanon)
+            }
+        }
+        if !unconnectedExtras.isEmpty {
+            emitAndExit(JSONResult(
+                ok: true,
+                code: 0,
+                message: "附加目录不在任何已连接父目录内：\(unconnectedExtras.joined(separator: ", "))",
+                folder_mode: "unconnected",
+                mount_dir: "",
+                mount_dirs: [],
+                target_dir: absDir,
+                connected_folders: connected,
+                active_user_alias: activeUserAlias,
+                recommended_roots: recommendedRootsStatus(connected: connected)
+            ))
+        }
         let mode = (best == absDir) ? "exact" : "parent"
+        let msg = resolvedAll.count > 1
+            ? (mode == "exact" ? "目标目录及 \(resolvedAll.count - 1) 个附加目录均已连接" : "已命中预连父目录：\(best)（含 \(resolvedAll.count - 1) 个附加目录）")
+            : (mode == "exact" ? "目标目录已直接连接" : "已命中预连父目录：\(best)")
         emitAndExit(JSONResult(
             ok: true,
             code: 0,
-            message: mode == "exact" ? "目标目录已直接连接" : "已命中预连父目录：\(best)",
+            message: msg,
             folder_mode: mode,
             mount_dir: best,
+            mount_dirs: resolvedAll,
             target_dir: absDir,
             connected_folders: connected,
             active_user_alias: activeUserAlias,
@@ -1698,6 +1899,7 @@ if cmd == "resolve-mount" {
         message: "目标目录不在任何已连接父目录内",
         folder_mode: "unconnected",
         mount_dir: "",
+        mount_dirs: [],
         target_dir: absDir,
         connected_folders: connected,
         active_user_alias: activeUserAlias,
@@ -2008,10 +2210,14 @@ if cmd == "connect-folder" {
 
 if cmd == "prepare-pool-slot" {
     var targetDir = ""
+    var extraDirs: [String] = []
     var i = 1
     while i < args.count {
         if args[i] == "--dir", i + 1 < args.count {
             targetDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--extra-dir", i + 1 < args.count {
+            extraDirs.append(args[i + 1])
             i += 2
         } else {
             i += 1
@@ -2031,6 +2237,25 @@ if cmd == "prepare-pool-slot" {
             target_dir: absDir
         ))
     }
+    var resolvedExtraRoots: [String] = []
+    var seenRoots: Set<String> = [bestRoot]
+    for rawExtra in extraDirs {
+        let extraCanon = canonicalPath(rawExtra)
+        guard let extraRoot = findBestConnectedRoot(targetCanonical: extraCanon, roots: connected) else {
+            emitAndExit(JSONResult(
+                ok: false,
+                code: 13,
+                error: "附加目录 \(extraCanon) 未在 Gemini 已连接目录中，请先在 Gemini 设置里添加后再建槽。",
+                folder_mode: "unconnected",
+                target_dir: extraCanon
+            ))
+        }
+        if !seenRoots.contains(extraRoot) {
+            seenRoots.insert(extraRoot)
+            resolvedExtraRoots.append(extraRoot)
+        }
+    }
+    let allMountRoots = [bestRoot] + resolvedExtraRoots
     guard let app = ensureGeminiRunning() else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "无法启动或连接 /Applications/Gemini.app"))
     }
@@ -2053,15 +2278,28 @@ if cmd == "prepare-pool-slot" {
         let r = ensureRestored()
         emitAndExit(JSONResult(ok: false, code: 12, error: "未能新建对话或切换到任务模式", prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    let conn = connectFolderViaMenu(axApp, targetDir: bestRoot, preferredMountDir: bestRoot)
+    let conn = connectFoldersViaMenu(
+        axApp,
+        primaryTargetDir: bestRoot,
+        preferredPrimaryMountDir: bestRoot,
+        extraTargetDirs: resolvedExtraRoots,
+        preferredExtraMountDirs: resolvedExtraRoots
+    )
     let r = ensureRestored()
     if !conn.ok {
         emitAndExit(JSONResult(ok: false, code: 13, error: conn.error ?? "挂载父目录失败", target_dir: absDir, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
-    let initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+    let actualMounts = conn.mountDirs.isEmpty ? allMountRoots : conn.mountDirs
+    let initPrompt: String
+    if actualMounts.count > 1 {
+        let extrasStr = actualMounts.dropFirst().joined(separator: ",")
+        initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)，extra_mounts=\(extrasStr)），请只回复 OK，不要修改任何文件。"
+    } else {
+        initPrompt = "[gapp-pool] 初始化后台复用会话槽位（mount=\(bestRoot)），请只回复 OK，不要修改任何文件。"
+    }
     let sent = inputAndSendPromptBackground(axApp, prompt: initPrompt)
     if !sent.ok {
-        emitAndExit(JSONResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mount_dir: bestRoot, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
+        emitAndExit(JSONResult(ok: false, code: 14, error: sent.error ?? "初始化槽位发送失败", mount_dir: bestRoot, mount_dirs: actualMounts, prev_app: snapshot.prevAppName, desktop_restored: r.restored, gemini_prev_state: snapshot.geminiPrevState, restore_steps: r.steps, restore_sec: r.elapsedSec))
     }
     var newConvId = ""
     _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
@@ -2076,9 +2314,10 @@ if cmd == "prepare-pool-slot" {
     emitAndExit(JSONResult(
         ok: true,
         code: 0,
-        message: "已预建挂载 \(bestRoot) 的复用会话槽位",
+        message: actualMounts.count > 1 ? "已预建挂载 \(actualMounts.joined(separator: " + ")) 的复用会话槽位" : "已预建挂载 \(bestRoot) 的复用会话槽位",
         folder_mode: conn.mode,
         mount_dir: bestRoot,
+        mount_dirs: actualMounts,
         target_dir: absDir,
         foreground_sec: 0.0,
         prev_app: snapshot.prevAppName,
@@ -2124,6 +2363,8 @@ if cmd == "dismiss-backup-prompt" {
 if cmd == "dispatch" {
     var targetDir = ""
     var mountDir: String? = nil
+    var extraDirs: [String] = []
+    var extraMountDirs: [String] = []
     var prompt = ""
     var allowFolderMenu = false
     var skipPostWait = false
@@ -2136,6 +2377,12 @@ if cmd == "dispatch" {
             i += 2
         } else if args[i] == "--mount-dir", i + 1 < args.count {
             mountDir = args[i + 1]
+            i += 2
+        } else if args[i] == "--extra-dir", i + 1 < args.count {
+            extraDirs.append(args[i + 1])
+            i += 2
+        } else if args[i] == "--extra-mount-dir", i + 1 < args.count {
+            extraMountDirs.append(args[i + 1])
             i += 2
         } else if args[i] == "--prompt", i + 1 < args.count {
             prompt = args[i + 1]
@@ -2185,6 +2432,33 @@ if cmd == "dispatch" {
         ))
     }
 
+    var resolvedExtraMounts: [String] = []
+    var seenExtra: Set<String> = [resolvedMount]
+    let rawExtraList = extraMountDirs.isEmpty ? extraDirs : extraMountDirs
+    for rawExtra in rawExtraList {
+        let extraCanon = canonicalPath(rawExtra)
+        let extraResolved: String
+        if !extraMountDirs.isEmpty {
+            extraResolved = extraCanon
+        } else if let bestExtra = findBestConnectedRoot(targetCanonical: extraCanon, roots: connected) {
+            extraResolved = bestExtra
+        } else {
+            emitAndExit(JSONResult(
+                ok: false,
+                code: 13,
+                error: "附加目录 \(extraCanon) 不在任何已连接父目录内。请先在 Gemini「设置 -> 已连接的文件夹」添加该目录。",
+                folder_mode: "unconnected",
+                target_dir: extraCanon,
+                foreground_sec: 0.0
+            ))
+        }
+        if !seenExtra.contains(extraResolved) {
+            seenExtra.insert(extraResolved)
+            resolvedExtraMounts.append(extraResolved)
+        }
+    }
+    let allResolvedMounts = [resolvedMount] + resolvedExtraMounts
+
     let prevName = NSWorkspace.shared.frontmostApplication?.localizedName ?? ""
     guard let app = ensureGeminiRunning() else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "无法启动或连接 /Applications/Gemini.app"))
@@ -2204,6 +2478,7 @@ if cmd == "dispatch" {
     let reuse = selectReusableMountedConversation(
         axApp,
         mountCanonical: resolvedMount,
+        extraMountsCanonical: resolvedExtraMounts,
         preferredConvIds: preferredConvIds,
         excludedConvIds: excludedConvIds
     )
@@ -2234,7 +2509,13 @@ if cmd == "dispatch" {
                 restore_sec: r.elapsedSec
             ))
         }
-        let conn = connectFolderViaMenu(axApp, targetDir: absDir, preferredMountDir: resolvedMount)
+        let conn = connectFoldersViaMenu(
+            axApp,
+            primaryTargetDir: absDir,
+            preferredPrimaryMountDir: resolvedMount,
+            extraTargetDirs: extraDirs.isEmpty ? resolvedExtraMounts : extraDirs,
+            preferredExtraMountDirs: resolvedExtraMounts
+        )
         // 文件夹菜单选完即刻恢复桌面，再在后台写入提示词并发送，把窗口/焦点打断压到最低
         let r = ensureRestored()
         if !conn.ok {
@@ -2244,6 +2525,7 @@ if cmd == "dispatch" {
                 error: conn.error ?? "连接项目文件夹失败",
                 folder_mode: conn.mode,
                 mount_dir: conn.mountDir,
+                mount_dirs: conn.mountDirs,
                 target_dir: absDir,
                 foreground_sec: 0.0,
                 prev_app: snapshot.prevAppName,
@@ -2253,6 +2535,7 @@ if cmd == "dispatch" {
                 restore_sec: r.elapsedSec
             ))
         }
+        let actualMounts = conn.mountDirs.isEmpty ? allResolvedMounts : conn.mountDirs
         folderMode = conn.mode
         dispatchMode = "new_menu"
         let sent = inputAndSendPromptBackground(axApp, prompt: prompt, skipPostWait: skipPostWait)
@@ -2263,6 +2546,7 @@ if cmd == "dispatch" {
                 error: sent.error ?? "发送任务失败",
                 folder_mode: folderMode,
                 mount_dir: conn.mountDir,
+                mount_dirs: actualMounts,
                 target_dir: absDir,
                 foreground_sec: 0.0,
                 prev_app: snapshot.prevAppName,
@@ -2290,6 +2574,7 @@ if cmd == "dispatch" {
             message: "任务已通过显式菜单建槽派发到 Gemini.app",
             folder_mode: folderMode,
             mount_dir: conn.mountDir,
+            mount_dirs: actualMounts,
             target_dir: absDir,
             foreground_sec: 0.0,
             prev_app: snapshot.prevAppName,
@@ -2310,6 +2595,7 @@ if cmd == "dispatch" {
             error: reuse.error ?? "未找到可复用的空闲已挂载会话",
             folder_mode: folderMode,
             mount_dir: resolvedMount,
+            mount_dirs: allResolvedMounts,
             target_dir: absDir,
             foreground_sec: 0.0,
             prev_app: prevName,
@@ -2326,6 +2612,7 @@ if cmd == "dispatch" {
             error: sent.error ?? "发送任务失败",
             folder_mode: folderMode,
             mount_dir: resolvedMount,
+            mount_dirs: allResolvedMounts,
             target_dir: absDir,
             foreground_sec: 0.0,
             prev_app: prevName,
@@ -2342,6 +2629,7 @@ if cmd == "dispatch" {
         message: sent.backupSkipped ? "任务已零弹窗复用会话后台派发（已自动跳过备份上限提示）" : "任务已零弹窗复用会话后台派发",
         folder_mode: folderMode,
         mount_dir: resolvedMount,
+        mount_dirs: allResolvedMounts,
         target_dir: absDir,
         foreground_sec: 0.0,
         prev_app: prevName,
@@ -2550,6 +2838,7 @@ if cmd == "conv-status" {
 if cmd == "continue-conv" {
     var convId = ""
     var mountDir = ""
+    var extraMountDirs: [String] = []
     var prompt = ""
     var i = 1
     while i < args.count {
@@ -2558,6 +2847,9 @@ if cmd == "continue-conv" {
             i += 2
         } else if args[i] == "--mount-dir", i + 1 < args.count {
             mountDir = args[i + 1]
+            i += 2
+        } else if (args[i] == "--extra-mount-dir" || args[i] == "--extra-dir"), i + 1 < args.count {
+            extraMountDirs.append(args[i + 1])
             i += 2
         } else if args[i] == "--prompt", i + 1 < args.count {
             prompt = args[i + 1]
@@ -2570,6 +2862,13 @@ if cmd == "continue-conv" {
         emitAndExit(JSONResult(ok: false, code: 2, error: "continue-conv 需要 --conv-id、--mount-dir 与 --prompt 参数"))
     }
     let mountCanonical = canonicalPath(mountDir)
+    var allMounts: [String] = [mountCanonical]
+    for rawExtra in extraMountDirs {
+        let extraCanon = canonicalPath(rawExtra)
+        if !extraCanon.isEmpty && !allMounts.contains(extraCanon) {
+            allMounts.append(extraCanon)
+        }
+    }
     guard let app = getGeminiApp() else {
         emitAndExit(JSONResult(ok: false, code: 11, error: "Gemini.app 未运行，无法续跑", conv_id: convId, continued: false))
     }
@@ -2727,14 +3026,15 @@ if cmd == "continue-conv" {
         }
     }
 
-    // 防串话护栏：核对目录芯片与正文均含本件 mount_dir 完整路径
-    if !conversationMatchesMountDir(wCheck, mountCanonical: mountCanonical, allConnected: allConnected) ||
+    // 防串话护栏：核对目录芯片与正文均含本件 mount_dir（及要求的附加目录）完整路径
+    if !conversationMatchesMountDirs(wCheck, mountDirs: allMounts, allConnected: allConnected) ||
        !conversationBodyHasMountPath(wCheck, mountCanonical: mountCanonical) {
         finishContinue(JSONResult(
             ok: false,
             code: 13,
-            error: "防串话护栏拦截：会话 \(convId) 正文未包含本件挂载路径 \(mountCanonical) 或目录标签不匹配，拒绝发送续跑提示",
+            error: "防串话护栏拦截：会话 \(convId) 正文未包含本件挂载路径 \(allMounts.joined(separator: ", ")) 或目录标签不匹配，拒绝发送续跑提示",
             mount_dir: mountCanonical,
+            mount_dirs: allMounts,
             conv_id: convId,
             conv_found: true,
             in_progress: false,
@@ -2778,6 +3078,7 @@ if cmd == "continue-conv" {
         code: 0,
         message: pressFallbackSelected ? "会话已处于选中态，已在原会话发送续跑提示" : "已在原会话发送续跑提示",
         mount_dir: mountCanonical,
+        mount_dirs: allMounts,
         backup_skipped: sent.backupSkipped,
         conv_id: convId,
         conv_found: true,
