@@ -564,32 +564,52 @@ func parseFolderChipLabel(_ text: String) -> (base: String, count: Int) {
     return (trimmed, trimmed.isEmpty ? 0 : 1)
 }
 
-func folderChipMatches(desc: String, help: String, expectedBases: [String], allowSuperset: Bool = true) -> Bool {
+func folderChipMatches(
+    desc: String,
+    help: String,
+    expectedBases: [String],
+    allowSuperset: Bool = true,
+    allowedSupersetBases: Set<String>? = nil
+) -> Bool {
     guard !desc.isEmpty, desc == help, !expectedBases.isEmpty else { return false }
     let parsed = parseFolderChipLabel(desc)
     guard parsed.count > 0 else { return false }
-    if expectedBases.count == 1 {
-        if parsed.count == 1 {
-            return parsed.base == expectedBases[0]
-        }
-        return allowSuperset && parsed.base == expectedBases[0]
-    }
     if parsed.count < expectedBases.count {
         return false
     }
     if !allowSuperset && parsed.count != expectedBases.count {
         return false
     }
-    return expectedBases.contains(parsed.base)
+    if expectedBases.contains(parsed.base) {
+        return true
+    }
+    // 多目录标签格式为 "<其中某目录名> +<N-1>"；当允许超集且挂载数 > 1 时，
+    // Gemini 可能按字母或列表顺序展示另一已挂载目录作为前缀，允许命中已知已授权目录名，
+    // 具体挂载路径完整性由 conversationMatchesMountDirs 的正文完整路径校验把关。
+    if allowSuperset && parsed.count > 1, let supersetBases = allowedSupersetBases {
+        return supersetBases.contains(parsed.base)
+    }
+    return false
 }
 
-func findSelectedFolderChipButton(_ mw: AXUIElement, expectedBases: [String], allowSuperset: Bool = true) -> AXUIElement? {
+func findSelectedFolderChipButton(
+    _ mw: AXUIElement,
+    expectedBases: [String],
+    allowSuperset: Bool = true,
+    allowedSupersetBases: Set<String>? = nil
+) -> AXUIElement? {
     guard hasRemoveFolderButton(mw) else { return nil }
     return axFind(mw, maxDepth: 15, pred: { el in
         guard axString(el, kAXRoleAttribute) == "AXButton" else { return false }
         let d = axString(el, kAXDescriptionAttribute)
         let h = axString(el, kAXHelpAttribute)
-        return folderChipMatches(desc: d, help: h, expectedBases: expectedBases, allowSuperset: allowSuperset)
+        return folderChipMatches(
+            desc: d,
+            help: h,
+            expectedBases: expectedBases,
+            allowSuperset: allowSuperset,
+            allowedSupersetBases: allowedSupersetBases
+        )
     })
 }
 
@@ -597,8 +617,18 @@ func hasExactFolderChip(_ mw: AXUIElement, expectedName: String, allowSuperset: 
     return findSelectedFolderChipButton(mw, expectedBases: [expectedName], allowSuperset: allowSuperset) != nil
 }
 
-func hasExactFolderChips(_ mw: AXUIElement, expectedBases: [String], allowSuperset: Bool = true) -> Bool {
-    return findSelectedFolderChipButton(mw, expectedBases: expectedBases, allowSuperset: allowSuperset) != nil
+func hasExactFolderChips(
+    _ mw: AXUIElement,
+    expectedBases: [String],
+    allowSuperset: Bool = true,
+    allowedSupersetBases: Set<String>? = nil
+) -> Bool {
+    return findSelectedFolderChipButton(
+        mw,
+        expectedBases: expectedBases,
+        allowSuperset: allowSuperset,
+        allowedSupersetBases: allowedSupersetBases
+    ) != nil
 }
 
 func hasSelectedFolderChip(_ mw: AXUIElement, expectedName: String) -> Bool {
@@ -762,7 +792,8 @@ func conversationMatchesMountDirs(_ mw: AXUIElement, mountDirs: [String], allCon
     guard let mountCanonical = mountDirs.first else { return false }
     let expectedBases = mountDirs.map { URL(fileURLWithPath: $0).lastPathComponent }
     let mountBase = expectedBases[0]
-    guard hasExactFolderChips(mw, expectedBases: expectedBases, allowSuperset: true) else { return false }
+    let connectedBases = Set(allConnected.map { URL(fileURLWithPath: $0).lastPathComponent })
+    guard hasExactFolderChips(mw, expectedBases: expectedBases, allowSuperset: true, allowedSupersetBases: connectedBases) else { return false }
 
     var texts: [String] = []
     collectNonSidebarTexts(mw, maxDepth: 20, out: &texts)

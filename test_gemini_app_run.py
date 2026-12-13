@@ -3498,6 +3498,70 @@ function run(argv) {
         self.assertEqual(pruned, 1)
         self.assertEqual(set(test_pool["conversations"].keys()), {"c_s2", "c_m1"})
 
+    def test_many_folders_extra_dirs_comma_and_subset_matching(self):
+        """支持任意数量（4+）附加文件夹：--extra-dirs 多值、逗号分隔 --extra-dir、多目录超集子集匹配与原生 resolve-mount。"""
+        d1 = self.root / "extra_1_pnpm"
+        d2 = self.root / "extra_2_brew"
+        d3 = self.root / "extra_3_skills"
+        d4 = self.root / "extra_4_shared"
+        for d in (d1, d2, d3, d4):
+            d.mkdir(parents=True, exist_ok=True)
+        env = self._base_env(connected=[self.parent_a, d1, d2, d3, d4])
+
+        # 1) 使用 --extra-dirs 一次传 4 个附加目录（共 5 个挂载目录）建槽
+        p_prep = subprocess.run(
+            [str(CLI_BIN), "prepare-pool", "--dir", str(self.parent_a), "--extra-dirs", str(d1), str(d2), str(d3), str(d4), "--count", "1"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_prep.returncode, 0, (p_prep.stdout, p_prep.stderr))
+        pool = json.loads((self.state_dir / "conv_pool.json").read_text(encoding="utf-8"))
+        cid_5 = next(iter(pool["conversations"].keys()))
+        expected_5 = [os.path.realpath(str(p)) for p in (self.parent_a, d1, d2, d3, d4)]
+        self.assertEqual(pool["conversations"][cid_5]["mount_dirs"], expected_5)
+
+        # 2) 使用逗号分隔 --extra-dir 请求其中 2 个子集附加目录，可命中 5 目录超集槽位
+        p_free_sub = subprocess.run(
+            [str(CLI_BIN), "pool-free", "--dir", str(self.child_a), "--extra-dir", f"{d1},{d3}", "--json"],
+            env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(p_free_sub.returncode, 0, (p_free_sub.stdout, p_free_sub.stderr))
+        free_sub = json.loads(p_free_sub.stdout)
+        self.assertEqual(free_sub["free_conv_ids"], [cid_5], free_sub)
+
+        # 3) 派发带 4 个附加目录（混用 --extra-dir 逗号与 --extra-dirs），全部透传给 helper
+        p_run = subprocess.run(
+            [
+                str(CLI_BIN), "--dir", str(self.child_a),
+                "--extra-dir", f"{d1},{d2}",
+                "--extra-dirs", str(d3), str(d4),
+                "--brief", str(self.brief), "--timeout", "1", "--poll", "0.2",
+            ],
+            env={**env, "FAKE_CONV_ID": cid_5, "GEMINI_APP_RUN_RESERVE_SEC": "0"},
+            capture_output=True, text=True,
+        )
+        self.assertEqual(p_run.returncode, 0, (p_run.stdout, p_run.stderr))
+        disp_logs = [r for r in self._read_logs() if r["cmd"] == "dispatch"]
+        self.assertEqual(len(disp_logs), 1, disp_logs)
+        self.assertEqual(disp_logs[0]["extra_mount_dirs"], expected_5[1:])
+
+        # 4) 原生 gemini-ax-helper resolve-mount 同时解析 5 个目录
+        plist_path = self.root / "five_folders.plist"
+        with plist_path.open("wb") as f:
+            plistlib.dump({"test_connected_folders": [str(self.parent_a), str(d1), str(d2), str(d3), str(d4)]}, f)
+        native_env = dict(os.environ, GEMINI_APP_RUN_PLIST=str(plist_path))
+        native_env.pop("GEMINI_APP_RUN_ACCOUNT_CONFIG", None)
+        native_env.pop("GEMINI_APP_RUN_USER_ALIAS", None)
+        res = subprocess.run(
+            [
+                str(HELPER_BIN), "resolve-mount", "--dir", str(self.child_a),
+                "--extra-dir", str(d1), "--extra-dir", str(d2), "--extra-dir", str(d3), "--extra-dir", str(d4),
+            ],
+            capture_output=True, text=True, env=native_env,
+        )
+        self.assertEqual(res.returncode, 0, (res.stdout, res.stderr))
+        ndata = json.loads(res.stdout.strip())
+        self.assertEqual(ndata["mount_dirs"], expected_5)
+
     def test_mcp_server_extra_dirs_schema_and_forwarding(self):
         """mcp_server.py 在 dispatch / followup schema 暴露 extra_dirs 并转发为 --extra-dir 参数。"""
         import mcp_server

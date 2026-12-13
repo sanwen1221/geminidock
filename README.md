@@ -160,9 +160,9 @@ bash scripts/doctor.sh
 # 1. 派一件活并等待结果（退出码 0 时 stdout 最后一行打印 result.md 绝对路径）
 geminidock --dir ~/projects/my-app --brief examples/brief-template.md --timeout 20
 
-# 1b. 同时挂载多个目录（如项目目录 + 工具链/依赖目录；需先在 Gemini App 中连接这些目录）
-geminidock prepare-pool --dir ~/projects/my-app --extra-dir ~/Library/pnpm --count 1
-geminidock --dir ~/projects/my-app --extra-dir ~/Library/pnpm --brief examples/brief-template.md --timeout 20
+# 1b. 同时挂载任意多个目录（如主项目 + 多个工具链/共享库目录；支持 --extra-dirs 一次传多个、重复 --extra-dir 或逗号分隔）
+geminidock prepare-pool --dir ~/projects/my-app --extra-dirs ~/Library/pnpm /opt/homebrew ~/.agents/skills --count 1
+geminidock --dir ~/projects/my-app --extra-dirs ~/Library/pnpm /opt/homebrew ~/.agents/skills --brief examples/brief-template.md --timeout 20
 
 # 2. 在同一对话里追问
 geminidock --dir ~/projects/my-app --conv-id <conv_id> --brief /tmp/followup.md

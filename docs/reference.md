@@ -7,17 +7,17 @@
 ## 1. CLI 子命令一览（`gemini-app-run`）
 
 ```bash
-# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时；可重复传 --extra-dir 同时挂载多个目录）
-gemini-app-run --dir <项目目录> [--extra-dir <附加目录> ...] --brief <任务书.md> [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
+# 派发新任务（阻塞等待 result.md 末行出现 DONE 或超时；支持不限数量的 --extra-dir 或 --extra-dirs 同时挂载多个目录）
+gemini-app-run --dir <项目目录> [--extra-dir <目录> ... | --extra-dirs <目录1> <目录2> ...] --brief <任务书.md> [--timeout 15] [--poll 2] [--allow-folder-menu] [--allow-open-panel]
 
 # 在已有 Gemini App 对话中追问续做
-gemini-app-run --dir <项目目录> [--extra-dir <附加目录> ...] --conv-id <conv_id> --brief <追问.md> [--timeout 15]
+gemini-app-run --dir <项目目录> [--extra-dir <目录> ... | --extra-dirs <目录1> <目录2> ...] --conv-id <conv_id> --brief <追问.md> [--timeout 15]
 
 # 会话复用池与目录挂载管理
-gemini-app-run prepare-pool --dir <父目录> [--extra-dir <附加目录> ...] [--count 2]
+gemini-app-run prepare-pool --dir <父目录> [--extra-dir <目录> ... | --extra-dirs <目录1> <目录2> ...] [--count 2]
 gemini-app-run pool-status
-gemini-app-run pool-free --dir <项目目录> [--extra-dir <附加目录> ...] [--json]
-gemini-app-run resolve-mount --dir <项目目录> [--extra-dir <附加目录> ...] [--json]
+gemini-app-run pool-free --dir <项目目录> [--extra-dir <目录> ... | --extra-dirs <目录1> <目录2> ...] [--json]
+gemini-app-run resolve-mount --dir <项目目录> [--extra-dir <目录> ... | --extra-dirs <目录1> <目录2> ...] [--json]
 gemini-app-run setup-roots [父目录 ...]
 gemini-app-run connect-folder --dir <父目录>
 

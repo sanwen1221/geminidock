@@ -214,22 +214,33 @@ def eprint(*args, **kwargs):
     print(*args, file=sys.stderr, **kwargs)
 
 
+def _split_extra_dir_token(raw: str) -> list[str]:
+    """拆分单个附加目录 token：若原路径本身存在则保持完整，否则允许逗号分隔传多个目录。"""
+    s = str(raw or "").strip()
+    if not s:
+        return []
+    if "," in s and not Path(s).expanduser().exists():
+        return [part.strip() for part in s.split(",") if part.strip()]
+    return [s]
+
+
 def _normalize_extra_dirs(
     cli_extra_dirs: list[str] | None = None,
     *,
     primary_dir: str | Path | None = None,
+    extra_dirs_multi: list[str] | None = None,
 ) -> list[str]:
-    """解析并去重附加挂载目录列表（命令行 --extra-dir 优先，否则读取 GEMINI_APP_RUN_EXTRA_DIRS）。"""
+    """解析并去重任意数量的附加挂载目录（--extra-dir / --extra-dirs 优先，否则读取 GEMINI_APP_RUN_EXTRA_DIRS）。"""
     raw_items: list[str] = []
-    if cli_extra_dirs:
-        for item in cli_extra_dirs:
-            s = str(item or "").strip()
-            if s:
-                raw_items.append(s)
+    combined_cli = [*(cli_extra_dirs or []), *(extra_dirs_multi or [])]
+    if combined_cli:
+        for item in combined_cli:
+            raw_items.extend(_split_extra_dir_token(item))
     else:
         env_raw = os.environ.get("GEMINI_APP_RUN_EXTRA_DIRS", "").strip()
         if env_raw:
-            raw_items = [p.strip() for p in env_raw.split(os.pathsep) if p.strip()]
+            for seg in env_raw.split(os.pathsep):
+                raw_items.extend(_split_extra_dir_token(seg))
     primary_canon = os.path.realpath(str(Path(primary_dir).expanduser().resolve())) if primary_dir else ""
     out: list[str] = []
     seen: set[str] = set()
@@ -243,6 +254,14 @@ def _normalize_extra_dirs(
         seen.add(canon)
         out.append(resolved)
     return out
+
+
+def _get_args_extra_dirs(args, *, primary_dir: str | Path | None = None) -> list[str]:
+    return _normalize_extra_dirs(
+        getattr(args, "extra_dir", None),
+        primary_dir=primary_dir,
+        extra_dirs_multi=getattr(args, "extra_dirs", None),
+    )
 
 
 def _canonical_mount_dirs(primary_mount: str, extra_mounts: list[str] | None = None) -> list[str]:
@@ -2118,7 +2137,7 @@ def cmd_resolve_mount(args) -> int:
         eprint("错误：resolve-mount 必须指定 --dir <项目文件夹>")
         return 2
     target = Path(args.dir).expanduser().resolve()
-    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=target)
+    extra_dirs = _get_args_extra_dirs(args, primary_dir=target)
     helper_args = ["resolve-mount", "--dir", str(target)]
     for extra in extra_dirs:
         helper_args += ["--extra-dir", extra]
@@ -2217,7 +2236,7 @@ def cmd_pool_free(args) -> int:
         eprint("错误：pool-free 必须指定 --dir <项目文件夹>")
         return 2
     target = Path(args.dir).expanduser().resolve()
-    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=target)
+    extra_dirs = _get_args_extra_dirs(args, primary_dir=target)
     helper_args = ["resolve-mount", "--dir", str(target)]
     for extra in extra_dirs:
         helper_args += ["--extra-dir", extra]
@@ -2291,7 +2310,7 @@ def cmd_prepare_pool(args) -> int:
     if not target.exists() or not target.is_dir():
         eprint(f"错误：目录不存在或不是文件夹：{target}")
         return 2
-    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=target)
+    extra_dirs = _get_args_extra_dirs(args, primary_dir=target)
     for extra in extra_dirs:
         p = Path(extra)
         if not p.exists() or not p.is_dir():
@@ -2404,7 +2423,7 @@ def cmd_run(args) -> int:
         eprint(f"错误：项目文件夹不存在或不是目录：{project_dir}")
         return 2
 
-    extra_dirs = _normalize_extra_dirs(getattr(args, "extra_dir", None), primary_dir=project_dir)
+    extra_dirs = _get_args_extra_dirs(args, primary_dir=project_dir)
     for extra in extra_dirs:
         ep = Path(extra)
         if not ep.exists() or not ep.is_dir():
@@ -3463,7 +3482,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("roots", nargs="*", help="配合 setup-roots 使用，自定义要预连的父目录列表")
     p.add_argument("--dir", help="项目文件夹路径（或 connect-folder / resolve-mount / prepare-pool / pool-free 的目标目录）")
-    p.add_argument("--extra-dir", action="append", default=[], help="附加挂载文件夹路径（可重复传多个，或通过 GEMINI_APP_RUN_EXTRA_DIRS 用冒号分隔），将与 --dir 同时挂载到同一会话")
+    p.add_argument("--extra-dir", action="append", default=[], help="附加挂载文件夹路径（不限数量，可重复传多个或用逗号分隔；也可用 --extra-dirs 或 GEMINI_APP_RUN_EXTRA_DIRS）")
+    p.add_argument("--extra-dirs", nargs="+", action="extend", default=[], help="一次传入多个附加挂载文件夹路径（不限数量，如 --extra-dirs /dir1 /dir2 /dir3）")
     p.add_argument("--brief", help="任务书文件路径（将拷贝到 <项目文件夹>/.gemini-task/<时间戳>/brief.md）")
     p.add_argument("--conv-id", help="指定复用或检查的会话 ID（followup 追问或 conv-health / rename-conv 使用）")
     p.add_argument("--conv-title", help="派发后把侧栏会话改成的标题（≤28 字）")
