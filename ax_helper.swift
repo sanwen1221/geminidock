@@ -1067,10 +1067,20 @@ func restoreSidebarScrollPosition(_ axApp: AXUIElement, scrollBefore: Double?, d
     return readSidebarScrollPos(mw)
 }
 
+func sidebarRowSelected(_ item: SidebarConvItem) -> Bool {
+    let state = isElementOrRowSelected(item.element)
+    return state.btnSelected || state.btnValueSelected || state.parentRowSelected
+}
+
+// 懒加载可能同时露出多个旧行，仅登记新出现且已选中的会话。
+func newSelectedConversationId(_ window: AXUIElement, beforeIds: Set<String>) -> String? {
+    listSidebarConversations(window).first { !$0.id.isEmpty && !beforeIds.contains($0.id) && sidebarRowSelected($0) }?.id
+}
+
 struct ReuseSelectionOutcome {
     var ok: Bool
     var convId: String?
-    var skippedBusyCount: Int
+    var allBusy = false
     var error: String?
 }
 
@@ -1083,107 +1093,72 @@ func selectReusableMountedConversation(
     excludedConvIds: Set<String>
 ) -> ReuseSelectionOutcome {
     guard ensureSidebarVisible(axApp), let mw = getMainWindow(axApp) else {
-        return ReuseSelectionOutcome(ok: false, convId: nil, skippedBusyCount: 0, error: "未能展开或读取 Gemini 侧边栏会话列表")
+        return ReuseSelectionOutcome(ok: false, convId: nil, error: "未能展开或读取 Gemini 侧边栏会话列表")
     }
 
     let requestedMounts = [mountCanonical] + extraMountsCanonical.filter { $0 != mountCanonical }
     let expectedBases = requestedMounts.map { URL(fileURLWithPath: $0).lastPathComponent }
     let allConnected = readAuthorizedConnectedFolders()
-    let allItems = listSidebarConversations(mw)
-    var byId: [String: SidebarConvItem] = [:]
-    for it in allItems { byId[it.id] = it }
+    let preferred = Set(preferredConvIds).subtracting(excludedConvIds)
+    var busy = Set<String>()
 
-    var skippedBusy = 0
-    var orderedCandidates: [(item: SidebarConvItem, registered: Bool)] = []
-    var seen: Set<String> = []
-
-    // 1. 优先尝试池中已登记、空闲且轮数最少的会话
-    for cid in preferredConvIds {
-        if excludedConvIds.contains(cid) {
-            skippedBusy += 1
-            continue
+    // 预检会还原滚动位置，派发时必须按 ID 重新定位，不能依赖当前屏的按钮快照。
+    func tryCandidate(_ id: String, registered: Bool) -> Bool {
+        let search = registered ? findSidebarConversationWithScroll(axApp, convId: id) : nil
+        defer {
+            if let search, search.scrolled {
+                _ = restoreSidebarScrollPosition(axApp, scrollBefore: search.scrollBefore, didScroll: true)
+            }
         }
-        guard let it = byId[cid] else { continue }
-        if isSidebarItemBusyOrNeedsAttention(it.desc) {
-            skippedBusy += 1
-            continue
-        }
-        orderedCandidates.append((it, true))
-        seen.insert(cid)
-    }
-
-    // 2. 其次扫描侧边栏其他未排除的空闲自动化会话（仅限最多 kMaxReuseScanCandidates 条）
-    var extraCount = 0
-    for it in allItems {
-        if seen.contains(it.id) { continue }
-        if excludedConvIds.contains(it.id) {
-            skippedBusy += 1
-            continue
-        }
-        if isSidebarItemBusyOrNeedsAttention(it.desc) {
-            skippedBusy += 1
-            continue
-        }
-        orderedCandidates.append((it, false))
-        seen.insert(it.id)
-        extraCount += 1
-        if extraCount >= kMaxReuseScanCandidates { break }
-    }
-
-    for cand in orderedCandidates {
-        // 每次点击前重新定位该按钮，防止列表重排导致句柄失效
-        guard let wNow = getMainWindow(axApp),
-              let btnNow = axFind(wNow, maxDepth: 16, pred: {
-                  axString($0, kAXRoleAttribute) == "AXButton" &&
-                  axString($0, "AXIdentifier") == cand.item.id
-              }) else {
-            continue
-        }
-        if isSidebarItemBusyOrNeedsAttention(axString(btnNow, kAXDescriptionAttribute)) {
-            skippedBusy += 1
-            continue
-        }
-        let pressErr = axPress(btnNow)
-        if pressErr != .success {
-            let alreadySelected = isSidebarConversationAlreadySelected(
-                btnNow,
-                convId: cand.item.id,
-                window: wNow,
-                mountCanonical: mountCanonical,
-                allConnected: allConnected
-            )
-            if !alreadySelected { continue }
+        guard let window = getMainWindow(axApp),
+              let item = search?.item ?? findSidebarConversationById(window, convId: id),
+              !isSidebarItemNeedsAttention(item.desc) else { return false }
+        if isSidebarItemBusy(item.desc) {
+            if registered { busy.insert(id) }
+            return false
         }
 
+        _ = axPress(item.element)
         let settled = waitUntil(timeoutSec: kConvSwitchTimeoutSec, intervalMs: 60) {
-            guard let w2 = getMainWindow(axApp) else { return false }
-            return findComposerTextArea(w2) != nil
+            guard let now = getMainWindow(axApp),
+                  let row = findSidebarConversationById(now, convId: id),
+                  sidebarRowSelected(row) else { return false }
+            return findComposerTextArea(now) != nil
         }
-        if !settled { continue }
-        usleep(120_000) // 依据: 等待右侧正文与目录芯片完成渲染; 实测: 80-120ms 稳定
+        guard settled else { return false }
+        usleep(120_000) // 等待右侧正文与目录芯片完成渲染。
+        guard let current = getMainWindow(axApp), isConversationIdleAndReady(current) else { return false }
+        if registered {
+            return hasExactFolderChips(current, expectedBases: expectedBases, allowSuperset: true)
+        }
+        return conversationMatchesMountDirs(current, mountDirs: requestedMounts, allConnected: allConnected)
+    }
 
-        guard let wCheck = getMainWindow(axApp) else { continue }
-        if !isConversationIdleAndReady(wCheck) {
-            skippedBusy += 1
-            continue
+    for id in preferredConvIds where preferred.contains(id) {
+        if tryCandidate(id, registered: true) {
+            return ReuseSelectionOutcome(ok: true, convId: id, error: nil)
         }
-        if cand.registered {
-            if hasExactFolderChips(wCheck, expectedBases: expectedBases, allowSuperset: true) {
-                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
-            }
-        } else {
-            if conversationMatchesMountDirs(wCheck, mountDirs: requestedMounts, allConnected: allConnected) {
-                return ReuseSelectionOutcome(ok: true, convId: cand.item.id, skippedBusyCount: skippedBusy, error: nil)
-            }
+    }
+
+    // 未登记的会话仍需核对自动化标记和目录，排除项不参与全忙判断。
+    var seen = preferred.union(excludedConvIds)
+    var remaining = kMaxReuseScanCandidates
+    for item in listSidebarConversations(mw) {
+        guard !item.id.isEmpty, seen.insert(item.id).inserted,
+              !isSidebarItemBusyOrNeedsAttention(item.desc) else { continue }
+        if tryCandidate(item.id, registered: false) {
+            return ReuseSelectionOutcome(ok: true, convId: item.id, error: nil)
         }
+        remaining -= 1
+        if remaining == 0 { break }
     }
 
     let extraHint = extraMountsCanonical.map { " --extra-dir \($0)" }.joined()
     return ReuseSelectionOutcome(
         ok: false,
         convId: nil,
-        skippedBusyCount: skippedBusy,
-        error: "未找到已挂载 \(requestedMounts.joined(separator: " + ")) 的空闲可复用会话（跳过忙碌/不匹配 \(skippedBusy) 个）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)\(extraHint)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
+        allBusy: !preferred.isEmpty && busy == preferred,
+        error: "未找到已挂载 \(requestedMounts.joined(separator: " + ")) 的空闲可复用会话（已登记候选 \(preferred.count) 个，进行中 \(busy.count) 个）。为避免弹出 ConnectedFolderNSMenu 导致浮窗与抢焦点，默认派发禁止弹窗建槽；请先一次性执行 `gemini-app-run prepare-pool --dir \(mountCanonical)\(extraHint)` 预建会话槽位，或显式加 `--allow-folder-menu`。"
     )
 }
 
@@ -2335,9 +2310,8 @@ if cmd == "prepare-pool-slot" {
     var newConvId = ""
     _ = waitUntil(timeoutSec: 5.0, intervalMs: 120) {
         guard let w2 = getMainWindow(axApp) else { return false }
-        let items = listSidebarConversations(w2)
-        if let added = items.first(where: { !beforeIds.contains($0.id) }) {
-            newConvId = added.id
+        if let added = newSelectedConversationId(w2, beforeIds: beforeIds) {
+            newConvId = added
             return true
         }
         return false
@@ -2592,8 +2566,8 @@ if cmd == "dispatch" {
         var newCid = ""
         _ = waitUntil(timeoutSec: 3.0, intervalMs: 120) {
             guard let w2 = getMainWindow(axApp) else { return false }
-            if let added = listSidebarConversations(w2).first(where: { !beforeIds.contains($0.id) }) {
-                newCid = added.id
+            if let added = newSelectedConversationId(w2, beforeIds: beforeIds) {
+                newCid = added
                 return true
             }
             return false
@@ -2619,7 +2593,6 @@ if cmd == "dispatch" {
             restore_sec: r.elapsedSec
         ))
     } else {
-        let allBusy = !preferredConvIds.isEmpty && reuse.skippedBusyCount > 0
         emitAndExit(JSONResult(
             ok: false,
             code: 13,
@@ -2631,7 +2604,7 @@ if cmd == "dispatch" {
             foreground_sec: 0.0,
             prev_app: prevName,
             dispatch_mode: "reuse_failed",
-            pool_all_busy: allBusy
+            pool_all_busy: reuse.allBusy
         ))
     }
 
